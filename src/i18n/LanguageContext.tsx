@@ -7,13 +7,23 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import { en, type TranslationKey } from './en';
 import { es } from './es';
+import { pt } from './pt';
 
-export type Language = 'en' | 'es';
+// Every UI language, each named in itself so it can be found whatever the current
+// one is. To add another: a dictionary file, an entry here and one in
+// `dictionaries`.
+export const LANGUAGES = [
+  { code: 'en', label: 'English', htmlLang: 'en' },
+  { code: 'es', label: 'Español', htmlLang: 'es' },
+  { code: 'pt', label: 'Português', htmlLang: 'pt-BR' },
+] as const;
+
+export type Language = (typeof LANGUAGES)[number]['code'];
 
 const STORAGE_KEY = 'app_language';
 const DEFAULT_LANGUAGE: Language = 'en';
 
-const dictionaries: Record<Language, Record<string, string>> = { en, es };
+const dictionaries: Record<Language, Record<string, string>> = { en, es, pt };
 
 interface LanguageContextValue {
   language: Language;
@@ -38,12 +48,13 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
   const [language, setLanguageState] = useState<Language>(() => {
     if (typeof window === 'undefined') return DEFAULT_LANGUAGE;
     const stored = window.localStorage.getItem(STORAGE_KEY);
-    if (stored === 'en' || stored === 'es') return stored;
-    return DEFAULT_LANGUAGE;
+    return LANGUAGES.find(l => l.code === stored)?.code ?? DEFAULT_LANGUAGE;
   });
 
   // Sync a localStorage cuando cambia
   useEffect(() => {
+    // Screen readers, spell checking and hyphenation follow <html lang>.
+    document.documentElement.lang = LANGUAGES.find(l => l.code === language)?.htmlLang ?? language;
     try {
       window.localStorage.setItem(STORAGE_KEY, language);
     } catch {

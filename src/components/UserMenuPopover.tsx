@@ -26,11 +26,11 @@ export function UserMenuPopover({
   onOpenApiToken,
 }: Props) {
   const { username, logout } = useAuth();
-  const { theme, iconColorMode, customIconColor } = useTheme();
   const { t } = useLanguage();
+  const { theme, iconColorMode, customIconColor } = useTheme();
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const displayName = username || 'Invitado';
+  const displayName = username || t('sidebar.guest');
   const role = username === 'admin' ? t('sidebar.adminRole') : t('sidebar.userRole');
 
   useEffect(() => {

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useWorkspace } from '../contexts/WorkspaceContext';
 import { XIcon, NotebookIcon } from './Icons';
-import { useLanguage } from '../i18n/LanguageContext';
+import { useLanguage, LANGUAGES } from '../i18n/LanguageContext';
 
 // Curated set of workspace icons. Large/colorful emojis work well at 20-24px.
 const WORKSPACE_ICONS = [
@@ -22,7 +22,7 @@ interface Props {
 
 export function WorkspaceSettings({ open, onClose, anchorRect }: Props) {
   const { workspace, updateWorkspace } = useWorkspace();
-  const { t } = useLanguage();
+  const { language, setLanguage, t } = useLanguage();
   const [name, setName] = useState(workspace.name);
   const [icon, setIcon] = useState(workspace.icon);
   const [saving, setSaving] = useState(false);
@@ -85,17 +85,21 @@ export function WorkspaceSettings({ open, onClose, anchorRect }: Props) {
     ? (isBottomAnchor
         ? {
             bottom: Math.max(16, window.innerHeight - anchorRect.top + 8),
+            maxHeight: anchorRect.top - 24,
             left: Math.max(12, Math.min(anchorRect.left, window.innerWidth - 340)),
           }
         : {
             top: anchorRect.bottom + 8,
+            maxHeight: window.innerHeight - anchorRect.bottom - 24,
             left: Math.max(12, Math.min(anchorRect.left, window.innerWidth - 340)),
           }
       )
     : {
-        top: '50%',
-        left: '50%',
-        transform: 'translate(-50%, -50%)',
+        // Centered with margins: the opening animation drives `transform`.
+        inset: 0,
+        margin: 'auto',
+        height: 'fit-content',
+        maxHeight: 'calc(100vh - 32px)',
       };
 
   return createPortal(
@@ -160,6 +164,23 @@ export function WorkspaceSettings({ open, onClose, anchorRect }: Props) {
               aria-label={`${t('settings.icon')} ${emo}`}
             >
               {emo}
+            </button>
+          ))}
+        </div>
+
+        {/* Applies at once and is kept in this browser, so it is not part of Save. */}
+        <div className="workspace-settings-label" id="workspace-settings-language">{t('lang.label')}</div>
+        <div className="workspace-settings-langs" role="group" aria-labelledby="workspace-settings-language">
+          {LANGUAGES.map(({ code, label, htmlLang }) => (
+            <button
+              key={code}
+              type="button"
+              lang={htmlLang}
+              className={`workspace-settings-lang ${code === language ? 'active' : ''}`}
+              onClick={() => setLanguage(code)}
+              aria-pressed={code === language}
+            >
+              {label}
             </button>
           ))}
         </div>

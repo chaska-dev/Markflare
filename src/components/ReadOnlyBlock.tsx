@@ -32,6 +32,7 @@ const renderPlain = (text: string) => ({ __html: plainTextToSafeHtml(text) });
 
 export function ReadOnlyBlock({ block, shareToken }: Props) {
   const navigate = useNavigate();
+  const { t } = useLanguage();
 
   // Links to other pages (`/page/<id>`) are editor routes behind the login, so
   // inside a share they point at the same share's page instead. SharedView
@@ -184,7 +185,7 @@ export function ReadOnlyBlock({ block, shareToken }: Props) {
           className="readonly-block readonly-file"
         >
           <span className="readonly-file-icon"><PaperclipIcon size={16} /></span>
-          <span className="readonly-file-name">{block.language || 'Attached file'}</span>
+          <span className="readonly-file-name">{block.language || t('editor.attachedFile')}</span>
         </a>
       );
     case 'subpage':
@@ -194,10 +195,10 @@ export function ReadOnlyBlock({ block, shareToken }: Props) {
         <a
           href={`/share/${encodeURIComponent(shareToken)}?p=${encodeURIComponent(block.content)}`}
           className="readonly-block readonly-subpage"
-          title="Open subpage"
+          title={t('shared.openSubpage')}
         >
           <span className="readonly-subpage-icon"><DocumentIcon size={16} /></span>
-          <span className="readonly-subpage-title">Subpage</span>
+          <span className="readonly-subpage-title">{t('slash.subpage')}</span>
           <span className="readonly-subpage-arrow"><ArrowUpRightIcon size={12} /></span>
         </a>
       );
@@ -289,6 +290,7 @@ function ReadOnlyImage({ src, alt }: { src: string; alt: string }) {
 }
 
 function CopyButton({ text }: { text: string }) {
+  const { t } = useLanguage();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = (e: React.MouseEvent) => {
@@ -304,11 +306,11 @@ function CopyButton({ text }: { text: string }) {
       type="button"
       className="readonly-code-copy-btn"
       onClick={handleCopy}
-      title="Copy code"
-      aria-label="Copy code"
+      title={t('editor.copyCode')}
+      aria-label={t('editor.copyCode')}
     >
       {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-      <span>{copied ? 'Copied' : 'Copy'}</span>
+      <span>{copied ? t('editor.copied') : t('editor.copy')}</span>
     </button>
   );
 }

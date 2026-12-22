@@ -408,7 +408,7 @@ const PageTreeItem = memo(function PageTreeItem({ page, level = 0, collapsed }: 
         onClick={handleClick}
         title={page.title || t('sidebar.untitledPage')}
         role="button"
-        aria-label={`Open ${page.title || t('sidebar.untitledPage')}`}
+        aria-label={t('sidebar.openPage', { title: page.title || t('sidebar.untitledPage') })}
       >
         <div className="page-item-icon">
           {page.icon || <DocumentIcon size={16} />}

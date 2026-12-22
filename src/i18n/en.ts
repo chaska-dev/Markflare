@@ -50,6 +50,8 @@ export const en = {
   'sidebar.searchTooltip': 'Search workspace (Ctrl+K)',
   'sidebar.userRole': 'Personal',
   'sidebar.adminRole': 'Admin',
+  'sidebar.guest': 'Guest',
+  'sidebar.openPage': 'Open {title}',
   'sidebar.themeLight': 'Switch to light mode',
   'sidebar.themeDark': 'Switch to dark mode',
 
@@ -79,6 +81,9 @@ export const en = {
   'page.share': 'Share page',
   'page.titlePlaceholder': 'Untitled',
   'page.changeIcon': 'Change icon',
+  'page.changeOrRemoveIcon': 'Change or remove icon',
+  'page.notFound': 'Page not found',
+  'page.outline': 'Section navigation',
   'page.delete': 'Delete page',
   'page.addBlock': 'Type something or press / for commands',
   'page.addBlockBelow': 'Type something',
@@ -113,6 +118,9 @@ export const en = {
   'login.username': 'Username',
   'login.password': 'Password',
   'login.submit': 'Sign in',
+  'login.showPassword': 'Show password',
+  'login.hidePassword': 'Hide password',
+  'login.tooManyAttempts': 'Too many attempts. Wait a minute and try again.',
   'login.invalidCredentials': 'Invalid username or password',
   'login.serverError': 'Could not connect to the server',
 
@@ -211,6 +219,25 @@ export const en = {
   'editor.uploadRetry': 'Retry',
   'editor.uploadRemove': 'Remove',
 
+  'editor.attachedFile': 'Attached file',
+  'editor.download': 'Download',
+  'editor.blockHandle': 'Drag to move or click for options',
+  'editor.blockOptions': 'Block options',
+  'editor.expandBlock': 'Expand block',
+  'editor.collapseBlock': 'Collapse block',
+  'editor.copyCode': 'Copy code',
+  'editor.copy': 'Copy',
+  'editor.copied': 'Copied',
+  'math.done': 'Done',
+  'math.placeholder': 'Write LaTeX formula (e.g. {example})',
+  'math.edit': 'Click to edit LaTeX formula',
+  'math.empty': 'Empty formula (click to write LaTeX)',
+
+  // Icon picker
+  'iconPicker.title': 'Select icon',
+  'iconPicker.random': 'Random',
+  'iconPicker.remove': 'Remove icon',
+
   // Block context menu (transform + actions)
   'ctx.transformTo': 'Convert to:',
   'ctx.delete': 'Delete',
@@ -296,12 +323,11 @@ export const en = {
   'shared.collapse': 'Collapse',
   'shared.expand': 'Expand',
   'shared.treeAria': 'Nested pages',
+  'shared.openSubpage': 'Open subpage',
   'shared.contentAria': 'Content',
 
   // Language switcher
   'lang.label': 'Language',
-  'lang.en': 'English',
-  'lang.es': 'Spanish',
 
   // User Menu Popover
   'userMenu.title': 'Account & Settings',

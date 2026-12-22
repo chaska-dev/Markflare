@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Block } from '../types';
 import { useScrollContainer } from '../hooks/useScrollContainer';
+import { useLanguage } from '../i18n/LanguageContext';
 import { documentOrder } from '../utils/blockSelection';
 
 interface Props {
@@ -16,6 +17,7 @@ interface HeadingItem {
 }
 
 export function DocumentOutline({ blocks }: Props) {
+  const { t } = useLanguage();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [hoveredHeading, setHoveredHeading] = useState<HeadingItem | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ top: number } | null>(null);
@@ -127,7 +129,7 @@ export function DocumentOutline({ blocks }: Props) {
     <nav
       ref={railRef}
       className="document-outline-rail"
-      aria-label="Section navigation"
+      aria-label={t('page.outline')}
       onMouseLeave={handleMouseLeave}
     >
       <div className="document-outline-capsules">

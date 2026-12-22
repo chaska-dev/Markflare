@@ -94,7 +94,7 @@ export function PageView() {
     return (
       <div className="empty-state">
         <div className="empty-state-icon">❌</div>
-        <div className="empty-state-text">Page not found</div>
+        <div className="empty-state-text">{t('page.notFound')}</div>
       </div>
     );
   }
@@ -349,7 +349,7 @@ export function PageView() {
             ref={iconBtnRef}
             className={`page-icon-btn ${hasCover ? 'page-icon-btn--cover-overlap' : ''}`}
             onClick={handleOpenIconPicker}
-            title="Change or remove icon"
+            title={t('page.changeOrRemoveIcon')}
           >
             {page.icon}
           </button>

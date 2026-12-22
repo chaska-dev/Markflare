@@ -722,9 +722,9 @@ export function Block({
         return (
           <a href={block.content ? `/api/files/${block.content}` : '#'} download={block.language || 'file'} className="block-file" ref={setRef as any} tabIndex={0} onKeyDown={(e) => onKeyDown(block.id, e)}>
             <span className="block-file-icon"><PaperclipIcon size={16} /></span>
-            <span className="block-file-name">{block.language || 'Attached file'}</span>
+            <span className="block-file-name">{block.language || t('editor.attachedFile')}</span>
             {fileSize !== undefined && <span className="block-file-size">{formatFileSize(fileSize)}</span>}
-            <span className="block-file-download">Download</span>
+            <span className="block-file-download">{t('editor.download')}</span>
           </a>
         );
       }
@@ -745,7 +745,7 @@ export function Block({
               navigate(`/page/${block.content}`);
             }}
             onKeyDown={(e) => onKeyDown(block.id, e)}
-            title={`Open ${title}`}
+            title={t('sidebar.openPage', { title })}
           >
             <span className="block-subpage-icon">{icon || <DocumentIcon size={16} />}</span>
             <span className="block-subpage-title">{title}</span>
@@ -961,8 +961,8 @@ export function Block({
               e.stopPropagation();
               onToggleCollapse?.(block.id);
             }}
-            title={isCollapsed ? 'Expand block' : 'Collapse block'}
-            aria-label={isCollapsed ? 'Expand block' : 'Collapse block'}
+            title={isCollapsed ? t('editor.expandBlock') : t('editor.collapseBlock')}
+            aria-label={isCollapsed ? t('editor.expandBlock') : t('editor.collapseBlock')}
             aria-expanded={!isCollapsed}
           >
             <ChevronRightSmallIcon size={12} />
@@ -992,9 +992,9 @@ export function Block({
             }
             setMenuPos({ x: rect.right + 4, y: rect.top });
           }}
-          title="Drag to move or click for options"
+          title={t('editor.blockHandle')}
           role="button"
-          aria-label="Block options"
+          aria-label={t('editor.blockOptions')}
           tabIndex={-1}
         >
           <MoreHorizontalIcon size={14} />
@@ -1660,6 +1660,7 @@ function CodeBlock({
   onLanguageChange?: (id: string, language: string) => void;
   renderContentEditable: (className: string, placeholderKey?: string) => React.ReactNode;
 }) {
+  const { t } = useLanguage();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = (e: React.MouseEvent) => {
@@ -1688,11 +1689,11 @@ function CodeBlock({
           type="button"
           className="block-code-copy-btn"
           onClick={handleCopy}
-          title="Copy code"
-          aria-label="Copy code"
+          title={t('editor.copyCode')}
+          aria-label={t('editor.copyCode')}
         >
           {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+          <span>{copied ? t('editor.copied') : t('editor.copy')}</span>
         </button>
       </div>
       <pre className="block-code-pre">
@@ -1761,13 +1762,13 @@ function MathBlock({
               className="block-math-done-btn"
               onClick={handleFinishEditing}
             >
-              Done
+              {t('math.done')}
             </button>
           </div>
           <textarea
             className="block-math-textarea"
             rows={2}
-            placeholder="Write LaTeX formula (e.g. \int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi})"
+            placeholder={t('math.placeholder', { example: String.raw`\int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi}` })}
             value={latexInput}
             autoFocus
             onChange={(e) => setLatexInput(e.target.value)}
@@ -1792,14 +1793,14 @@ function MathBlock({
         <div
           className="block-math-display"
           onClick={() => setEditing(true)}
-          title="Click to edit LaTeX formula"
+          title={t('math.edit')}
         >
           {renderedHtml === null ? loadingFallback : renderedHtml ? (
             <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />
           ) : (
             <div className="block-math-placeholder">
               <MathIcon size={16} />
-              <span>Empty formula (click to write LaTeX)</span>
+              <span>{t('math.empty')}</span>
             </div>
           )}
         </div>

@@ -42,7 +42,7 @@ const CLIENT_OPTIONS: ClientOption[] = [
 ];
 
 export function ApiTokenModal({ open, onClose }: Props) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const modalRef = useRef<HTMLDivElement | null>(null);
 
   const [view, setView] = useState<'list' | 'create'>('list');
@@ -235,7 +235,7 @@ export function ApiTokenModal({ open, onClose }: Props) {
   const activeOption = CLIENT_OPTIONS.find((c) => c.id === selectedClient);
 
   const formattedDate = generatedExpiresAt
-    ? new Date(generatedExpiresAt).toLocaleDateString(undefined, {
+    ? new Date(generatedExpiresAt).toLocaleDateString(language, {
         year: 'numeric',
         month: 'short',
         day: 'numeric',
@@ -375,7 +375,7 @@ export function ApiTokenModal({ open, onClose }: Props) {
                 tokens.map((tk) => {
                   const isConfirming = confirmRevokeId === tk.id;
                   const isRevoking = revokingId === tk.id;
-                  const expDate = new Date(tk.expiresAt).toLocaleDateString(undefined, {
+                  const expDate = new Date(tk.expiresAt).toLocaleDateString(language, {
                     year: 'numeric',
                     month: 'short',
                     day: 'numeric',

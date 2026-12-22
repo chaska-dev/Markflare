@@ -1,7 +1,6 @@
 // Spanish translations. Mismas keys que en.ts. Mantenerlas en sync — si
 // agregás una key a en.ts también tiene que ir acá.
 import type { TranslationKey } from './en';
-import { en } from './en';
 
 export const es: Record<TranslationKey, string> = {
   // App
@@ -51,6 +50,8 @@ export const es: Record<TranslationKey, string> = {
   'sidebar.searchTooltip': 'Buscar en todo el workspace (Ctrl+K)',
   'sidebar.userRole': 'Personal',
   'sidebar.adminRole': 'Admin',
+  'sidebar.guest': 'Invitado',
+  'sidebar.openPage': 'Abrir {title}',
   'sidebar.themeLight': 'Cambiar a modo claro',
   'sidebar.themeDark': 'Cambiar a modo oscuro',
 
@@ -80,6 +81,9 @@ export const es: Record<TranslationKey, string> = {
   'page.share': 'Compartir página',
   'page.titlePlaceholder': 'Sin título',
   'page.changeIcon': 'Cambiar icono',
+  'page.changeOrRemoveIcon': 'Cambiar o quitar icono',
+  'page.notFound': 'Página no encontrada',
+  'page.outline': 'Navegación por secciones',
   'page.delete': 'Eliminar página',
   'page.addBlock': 'Escribe algo o pulsa / para comandos',
   'page.addBlockBelow': 'Escribe algo',
@@ -93,7 +97,7 @@ export const es: Record<TranslationKey, string> = {
   'search.placeholder': 'Buscar páginas, apuntes, fórmulas o código... (Esc para salir)',
   'search.ariaLabel': 'Buscar en tus notas',
   'search.clear': 'Limpiar búsqueda',
-  'search.hint': 'Escribe para buscar en todo tu workspace de estudio.',
+  'search.hint': 'Escribe para buscar en todo tu workspace.',
   'search.navKey': 'navegar',
   'search.selectKey': 'seleccionar',
   'search.closeKey': 'cerrar',
@@ -114,15 +118,18 @@ export const es: Record<TranslationKey, string> = {
   'login.username': 'Usuario',
   'login.password': 'Contraseña',
   'login.submit': 'Entrar',
+  'login.showPassword': 'Mostrar contraseña',
+  'login.hidePassword': 'Ocultar contraseña',
+  'login.tooManyAttempts': 'Demasiados intentos. Espera un minuto y vuelve a intentarlo.',
   'login.invalidCredentials': 'Usuario o contraseña inválidos',
   'login.serverError': 'No se pudo conectar al servidor',
 
   // Share popover
   'share.title': 'Compartir',
-  'share.inactive': 'Sin share activo',
+  'share.inactive': 'Sin enlace activo',
   'share.activate': 'Activar enlace público',
   'share.activated': 'Enlace público activo',
-  'share.helpInactive': 'Activá un enlace público para compartir {title} con quien quieras. Toda persona con el link podrá ver la página y sus subpáginas.',
+  'share.helpInactive': 'Activa un enlace público para compartir {title} con quien quieras. Toda persona con el link podrá ver la página y sus subpáginas.',
   'share.publicUrl': 'Cualquiera con el enlace puede ver esta página',
   'share.copy': 'Copiar enlace',
   'share.copied': '¡Copiado!',
@@ -184,11 +191,11 @@ export const es: Record<TranslationKey, string> = {
   'editor.tableHeaderColumn': 'Columna de cabecera',
   'editor.tableResizeColumn': 'Arrastra para redimensionar, doble clic para restablecer',
   'editor.columnResize': 'Arrastra para redimensionar, doble clic para restablecer',
-  'editor.dropRelease': 'Soltá para subir',
+  'editor.dropRelease': 'Suelta para subir',
   'editor.uploadFailed': 'No se pudo subir {{name}}',
   'editor.dismissError': 'Descartar',
   'editor.fileTooLarge': '{{name}} pesa más de {{max}} MB y no se subió',
-  'editor.imagePlaceholder': 'Hacé clic o escribí /image para subir',
+  'editor.imagePlaceholder': 'Haz clic o escribe /image para subir',
   'editor.imageAlt': 'Imagen',
   'editor.imageAlignLeft': 'Alinear a la izquierda',
   'editor.imageAlignCenter': 'Centrar',
@@ -212,6 +219,25 @@ export const es: Record<TranslationKey, string> = {
   'editor.uploadRetry': 'Reintentar',
   'editor.uploadRemove': 'Quitar',
 
+  'editor.attachedFile': 'Archivo adjunto',
+  'editor.download': 'Descargar',
+  'editor.blockHandle': 'Arrastra para mover o haz clic para ver opciones',
+  'editor.blockOptions': 'Opciones del bloque',
+  'editor.expandBlock': 'Expandir bloque',
+  'editor.collapseBlock': 'Contraer bloque',
+  'editor.copyCode': 'Copiar código',
+  'editor.copy': 'Copiar',
+  'editor.copied': 'Copiado',
+  'math.done': 'Listo',
+  'math.placeholder': 'Escribe una fórmula LaTeX (ej. {example})',
+  'math.edit': 'Haz clic para editar la fórmula LaTeX',
+  'math.empty': 'Fórmula vacía (haz clic para escribir LaTeX)',
+
+  // Icon picker
+  'iconPicker.title': 'Seleccionar icono',
+  'iconPicker.random': 'Aleatorio',
+  'iconPicker.remove': 'Quitar icono',
+
   // Block context menu
   'ctx.transformTo': 'Convertir a:',
   'ctx.delete': 'Eliminar',
@@ -220,19 +246,19 @@ export const es: Record<TranslationKey, string> = {
   'ctx.heading1': 'Título 1',
   'ctx.heading2': 'Título 2',
   'ctx.heading3': 'Título 3',
-  'ctx.bullet': 'Bullet',
+  'ctx.bullet': 'Viñetas',
   'ctx.numbered': 'Numerada',
-  'ctx.todo': 'To-do',
-  'ctx.quote': 'Quote',
-  'ctx.code': 'Code',
-  'ctx.callout': 'Callout',
+  'ctx.todo': 'Tarea',
+  'ctx.quote': 'Cita',
+  'ctx.code': 'Código',
+  'ctx.callout': 'Nota destacada',
   'ctx.copyLink': 'Copiar enlace',
   'ctx.openInNewTab': 'Abrir en una pestaña nueva',
   'ctx.refreshPreview': 'Actualizar vista previa',
   'ctx.toBookmark': 'Marcador web',
   'ctx.toEmbed': 'Incrustar',
   'ctx.toLink': 'Enlace',
-  'ctx.divider': 'Divider',
+  'ctx.divider': 'Divisor',
 
   // Slash menu
   'slash.empty': 'Sin resultados',
@@ -297,12 +323,11 @@ export const es: Record<TranslationKey, string> = {
   'shared.collapse': 'Colapsar',
   'shared.expand': 'Expandir',
   'shared.treeAria': 'Páginas anidadas',
+  'shared.openSubpage': 'Abrir subpágina',
   'shared.contentAria': 'Contenido',
 
   // Language switcher
   'lang.label': 'Idioma',
-  'lang.en': 'Inglés',
-  'lang.es': 'Español',
 
   // User Menu Popover
   'userMenu.title': 'Cuenta y Ajustes',
@@ -369,10 +394,10 @@ export const es: Record<TranslationKey, string> = {
 
   // Import Markdown Modal
   'importModal.title': 'Importar Markdown',
-  'importModal.subtitle': 'Arrastrá un archivo .md o explorá para elegir uno de tu equipo.',
+  'importModal.subtitle': 'Arrastra un archivo .md o explora para elegir uno de tu equipo.',
   'importModal.close': 'Cerrar',
-  'importModal.dropHere': 'Arrastrá tu archivo .md acá',
-  'importModal.dropNow': 'Soltá para importar',
+  'importModal.dropHere': 'Arrastra tu archivo .md aquí',
+  'importModal.dropNow': 'Suelta para importar',
   'importModal.or': 'o',
   'importModal.browse': 'explorar archivos',
   'importModal.acceptsExt': 'Acepta archivos .md (Markdown / texto plano)',
@@ -383,7 +408,7 @@ export const es: Record<TranslationKey, string> = {
   'importModal.errorReadFile': 'No se pudo leer el contenido del archivo',
   'importModal.errorNotMarkdown': 'Solo se pueden importar archivos Markdown o de texto',
   'importModal.errorLoadPages': 'No se pudo cargar la lista de páginas',
-  'importModal.whereQuestion': '¿Dónde querés que viva esta página?',
+  'importModal.whereQuestion': '¿Dónde quieres que viva esta página?',
   'importModal.parentRoot': 'Raíz del workspace',
   'importModal.parentRootDesc': 'Nivel superior — aparece como página suelta en el sidebar.',
   'importModal.parentNested': 'O anidarla dentro de una página existente:',

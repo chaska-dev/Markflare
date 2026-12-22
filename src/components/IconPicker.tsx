@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useLanguage } from '../i18n/LanguageContext';
 
 const CATEGORIES = [
   {
@@ -30,6 +31,7 @@ interface IconPickerProps {
 }
 
 export function IconPicker({ open, onClose, onSelect, onRemove, anchorRect }: IconPickerProps) {
+  const { t } = useLanguage();
   const [activeTab, setActiveTab] = useState(0);
   const popoverRef = useRef<HTMLDivElement>(null);
 
@@ -84,7 +86,7 @@ export function IconPicker({ open, onClose, onSelect, onRemove, anchorRect }: Ic
         zIndex: 1000,
       }}
       role="dialog"
-      aria-label="Select icon"
+      aria-label={t('iconPicker.title')}
     >
       <div className="icon-picker-header">
         <div className="icon-picker-tabs">
@@ -118,7 +120,7 @@ export function IconPicker({ open, onClose, onSelect, onRemove, anchorRect }: Ic
 
       <div className="icon-picker-footer">
         <button className="icon-picker-action-btn" onClick={handleRandom}>
-          🎲 Random
+          🎲 {t('iconPicker.random')}
         </button>
         {onRemove && (
           <button
@@ -128,7 +130,7 @@ export function IconPicker({ open, onClose, onSelect, onRemove, anchorRect }: Ic
               onClose();
             }}
           >
-            Remove icon
+            {t('iconPicker.remove')}
           </button>
         )}
       </div>

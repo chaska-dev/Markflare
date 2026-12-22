@@ -4,9 +4,11 @@ import { Sidebar } from './Sidebar';
 import { useSidebar } from '../contexts/SidebarContext';
 import { MenuIcon } from './Icons';
 import { SearchModal } from './SearchModal';
+import { useLanguage } from '../i18n/LanguageContext';
 import { ScrollContainerContext } from '../hooks/useScrollContainer';
 
 export function Layout() {
+  const { t } = useLanguage();
   const { isMobile, mobileOpen, toggleMobile } = useSidebar();
   const [searchOpen, setSearchOpen] = useState(false);
   // Shared with PageView / DocumentOutline / SlashMenu: `.main-content` is the real scroller.
@@ -31,8 +33,8 @@ export function Layout() {
           <button
             className="mobile-sidebar-toggle"
             onClick={toggleMobile}
-            aria-label="Open sidebar"
-            title="Open sidebar"
+            aria-label={t('sidebar.openSidebar')}
+            title={t('sidebar.openSidebar')}
           >
             <MenuIcon size={18} />
           </button>

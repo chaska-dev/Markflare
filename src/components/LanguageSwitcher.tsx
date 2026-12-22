@@ -1,6 +1,6 @@
-// Small EN/ES dropdown. Defaults to English; persists in localStorage.
+// Small language dropdown. Defaults to English; persists in localStorage.
 import React, { useState, useRef, useEffect } from 'react';
-import { useLanguage, type Language } from '../i18n/LanguageContext';
+import { useLanguage, LANGUAGES, type Language } from '../i18n/LanguageContext';
 import { GlobeIcon } from './Icons';
 
 interface Props {
@@ -53,24 +53,19 @@ export function LanguageSwitcher({ direction = 'up', align = 'left' }: Props) {
       </button>
       {open && (
         <div className="lang-switcher-menu" role="menu">
-          <button
-            type="button"
-            className={`lang-switcher-item${language === 'en' ? ' is-active' : ''}`}
-            onClick={() => choose('en')}
-            role="menuitem"
-          >
-            <span className="lang-switcher-item-code">EN</span>
-            <span>{t('lang.en')}</span>
-          </button>
-          <button
-            type="button"
-            className={`lang-switcher-item${language === 'es' ? ' is-active' : ''}`}
-            onClick={() => choose('es')}
-            role="menuitem"
-          >
-            <span className="lang-switcher-item-code">ES</span>
-            <span>{t('lang.es')}</span>
-          </button>
+          {LANGUAGES.map(({ code, label, htmlLang }) => (
+            <button
+              key={code}
+              type="button"
+              className={`lang-switcher-item${language === code ? ' is-active' : ''}`}
+              onClick={() => choose(code)}
+              role="menuitemradio"
+              aria-checked={language === code}
+            >
+              <span className="lang-switcher-item-code">{code.toUpperCase()}</span>
+              <span lang={htmlLang}>{label}</span>
+            </button>
+          ))}
         </div>
       )}
     </div>
