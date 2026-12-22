@@ -1,6 +1,10 @@
 <div align="center">
   <img src="public/logo.svg" alt="Markflare logo" width="220" />
   <h1>Markflare</h1>
+
+  <a href="README.md"><img src="https://img.shields.io/badge/English-F38020?style=for-the-badge" alt="English" /></a>
+  <a href="README.es.md"><img src="https://img.shields.io/badge/Espa%C3%B1ol-404040?style=for-the-badge" alt="Español" /></a>
+  <a href="README.pt-BR.md"><img src="https://img.shields.io/badge/Portugu%C3%AAs-404040?style=for-the-badge" alt="Português" /></a>
 </div>
 
 <div align="center">
@@ -27,6 +31,23 @@ and file uploads, and a bilingual interface (English / Spanish).
 - **File storage in R2** — uploads up to 25 MB, never stored in the database.
 - **MCP server** — connect AI assistants (Claude Desktop, Cursor, Zed) to your workspace.
 - **Bilingual UI** — English and Spanish, switchable at runtime.
+
+## Screenshots
+
+![Page editor with cover, columns, to-dos and a table](docs/screenshots/en/editor.png)
+
+| Dark mode | `/` command menu |
+|---|---|
+| ![Editor in dark mode](docs/screenshots/en/dark.png) | ![Command menu open in the editor](docs/screenshots/en/slash-menu.png) |
+| **Code and math** | **Public share link** |
+| ![Code block and math formula](docs/screenshots/en/code-math.png) | ![Read-only public view of a page](docs/screenshots/en/share.png) |
+
+<details>
+<summary>Login screen</summary>
+
+![Login screen](docs/screenshots/en/login.png)
+
+</details>
 
 ## Contents
 
