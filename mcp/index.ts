@@ -80,7 +80,7 @@ async function getAuthToken(): Promise<string> {
 
   const data = (await res.json()) as { token: string; expiresAt?: number };
   cachedToken = data.token;
-  tokenExpiresAt = data.expiresAt ? data.expiresAt * 1000 : now + 24 * 60 * 60 * 1000;
+  tokenExpiresAt = data.expiresAt ? data.expiresAt : now + 24 * 60 * 60 * 1000;
   return cachedToken;
 }
 
@@ -265,7 +265,8 @@ server.tool(
       }
 
       const formatted = results.map((r) => {
-        return `- [${r.page_title || 'Untitled'}] (Page ID: ${r.page_id})\n  Match: ${r.content || ''}`;
+        const kind = r.match_type === 'block' ? `block ${r.block_type || ''}`.trim() : 'page';
+        return `- [${r.title || 'Untitled'}] (${kind}, Page ID: ${r.page_id})\n  Match: ${r.snippet || ''}`;
       });
 
       return {
@@ -294,7 +295,7 @@ server.tool(
   },
   async ({ pageId }) => {
     try {
-      const res = await apiRequest<{ page: any }>(`/api/pages/${pageId}`);
+      const res = await apiRequest<{ page: any }>(`/api/pages/${encodeURIComponent(pageId)}`);
       const page = res.page;
       return {
         content: [

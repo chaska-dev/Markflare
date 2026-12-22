@@ -3,6 +3,7 @@ import { handle } from 'hono/cloudflare-pages';
 import type { Context } from 'hono';
 import { parseMarkdownToBlocks, blocksToMarkdown } from '../../server/shared/markdown';
 import { parseBlockProps, serializeBlockProps } from '../../server/shared/blockProps';
+import { clampTokenDays, tokenPreview, SCRUB_TOKENS_SQL } from '../../server/shared/apiTokens';
 import {
   fetchLinkPreview,
   LinkPreviewError,
@@ -92,12 +93,12 @@ async function isDescendantBlock(db: D1Database, candidate: string, ancestor: st
   return false;
 }
 
-// Normalize a block read from D1: convert `collapsed` to boolean, parse
+// Normalize a block read from D1: convert `checked` and `collapsed` to boolean, parse
 // `props` (JSON text) into an object, leave `parent_id` as-is (string or
 // null). Used in every route that returns a block to the frontend.
 function normalizeBlock(b: any): any {
   if (!b) return b;
-  return { ...b, collapsed: Boolean(b.collapsed), props: parseBlockProps(b.props) };
+  return { ...b, checked: Boolean(b.checked), collapsed: Boolean(b.collapsed), props: parseBlockProps(b.props) };
 }
 
 // Normalize a page read from D1: the 0/1 flags become booleans so the API
@@ -198,8 +199,10 @@ let schemaInitialized = false;
 async function ensureSchema(db: D1Database) {
   if (schemaInitialized) return;
   try {
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS files (
+    // One statement each: D1's exec() treats every line as a separate query, so
+    // multi-line SQL always failed there.
+    await db.batch([
+      `CREATE TABLE IF NOT EXISTS files (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         mime_type TEXT NOT NULL,
@@ -208,46 +211,43 @@ async function ensureSchema(db: D1Database) {
         page_id TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE SET NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_files_page ON files(page_id);
-
-      CREATE TABLE IF NOT EXISTS workspace (
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_files_page ON files(page_id)`,
+      `CREATE TABLE IF NOT EXISTS workspace (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         name TEXT NOT NULL DEFAULT 'My Workspace',
         icon TEXT NOT NULL DEFAULT '📋',
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-      INSERT OR IGNORE INTO workspace (id, name, icon) VALUES (1, 'My Workspace', '📋');
-
-      CREATE TABLE IF NOT EXISTS page_shares (
+      )`,
+      `INSERT OR IGNORE INTO workspace (id, name, icon) VALUES (1, 'My Workspace', '📋')`,
+      `CREATE TABLE IF NOT EXISTS page_shares (
         page_id TEXT PRIMARY KEY,
         token TEXT NOT NULL UNIQUE,
         revoked INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS idx_page_shares_token ON page_shares(token);
-
-      CREATE TABLE IF NOT EXISTS api_tokens (
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_page_shares_token ON page_shares(token)`,
+      `CREATE TABLE IF NOT EXISTS api_tokens (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL DEFAULT 'MCP Token',
         token TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         expires_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_api_tokens_id ON api_tokens(id);
-    `);
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_api_tokens_id ON api_tokens(id)`,
+      SCRUB_TOKENS_SQL,
+    ].map(sql => db.prepare(sql)));
     schemaInitialized = true;
   } catch (err) {
     console.error('[db] ensureSchema error:', err);
   }
 }
 
-// Foreign keys ON per request. D1 (Cloudflare), like SQLite, has
-// foreign_keys = OFF by default on every new connection.
+// D1 enforces foreign keys on every query by default (unlike plain SQLite), so
+// no PRAGMA is needed here.
 app.use('*', async (c, next) => {
   if (c.env?.DB) {
-    await c.env.DB.exec('PRAGMA foreign_keys = ON');
     await ensureSchema(c.env.DB);
   }
   await next();
@@ -351,15 +351,14 @@ app.get('/share/:token', async (c) => {
     if (!root) return c.json({ error: 'Link not found or disabled' }, 404);
 
     const ids = await collectDescendantPageIds(c, root.id, true);
-    const placeholders = ids.map(() => '?').join(',');
-    const { results: pages } = await c.env.DB
-      .prepare(`SELECT * FROM pages WHERE id IN (${placeholders}) ORDER BY position ASC, created_at ASC`)
-      .bind(...ids)
-      .all();
+    // Chunked lookup, so the overall order has to be applied here.
+    const pages = (await selectIn(c.env.DB, 'SELECT * FROM pages WHERE id IN', ids)).sort(
+      (a, b) => a.position - b.position || String(a.created_at).localeCompare(String(b.created_at))
+    );
     return c.json({ root: normalizePage(root), pages: pages.map(normalizePage) });
   } catch (err: any) {
     console.error('Error in GET /share/:token:', err);
-    return c.json({ error: err?.message || 'Error fetching shared page' }, 500);
+    return c.json({ error: 'Error fetching shared page' }, 500);
   }
 });
 
@@ -388,7 +387,7 @@ app.get('/share/:token/page/:pageId', async (c) => {
     return c.json({ page: normalizePage(page), blocks: blocks.map(normalizeBlock) });
   } catch (err: any) {
     console.error('Error in GET /share/:token/page/:pageId:', err);
-    return c.json({ error: err?.message || 'Error fetching content' }, 500);
+    return c.json({ error: 'Error fetching content' }, 500);
   }
 });
 
@@ -413,6 +412,11 @@ const authMiddleware = async (c: Context<{ Bindings: Bindings }>, next: () => Pr
       return c.json({ error: 'Token has been revoked' }, 401);
     }
   }
+  // API tokens are handed to external tools: they must not be able to mint new
+  // tokens (which would outlive their own revocation) or revoke other ones.
+  if (v.isApi && new URL(c.req.url).pathname.startsWith('/api/auth/token')) {
+    return c.json({ error: 'API tokens cannot manage tokens' }, 403);
+  }
   await next();
 };
 
@@ -436,11 +440,11 @@ app.post('/auth/token', async (c) => {
     // optional body
   }
   const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 100) : 'MCP Token';
-  const expiresInDays = Number(body?.expiresInDays) || 365;
+  const expiresInDays = clampTokenDays(body?.expiresInDays);
   const ttlMs = expiresInDays * 24 * 60 * 60 * 1000;
   const id = crypto.randomUUID();
   const { token, expiresAt } = await issueToken(env.username, env.secret, ttlMs, id);
-  await c.env.DB.prepare('INSERT INTO api_tokens (id, name, token, expires_at) VALUES (?, ?, ?, ?)').bind(id, name, token, expiresAt).run();
+  await c.env.DB.prepare('INSERT INTO api_tokens (id, name, token, expires_at) VALUES (?, ?, ?, ?)').bind(id, name, tokenPreview(token), expiresAt).run();
   return c.json({ id, name, token, expiresAt, createdAt: new Date().toISOString() });
 });
 
@@ -449,7 +453,7 @@ app.get('/auth/tokens', async (c) => {
   const tokens = (results || []).map((r: any) => ({
     id: r.id,
     name: r.name,
-    tokenPreview: r.token.length > 24 ? `${r.token.slice(0, 12)}...${r.token.slice(-8)}` : r.token,
+    tokenPreview: tokenPreview(r.token),
     createdAt: r.created_at,
     expiresAt: r.expires_at,
   }));
@@ -504,7 +508,7 @@ app.get('/pages/:id/share', async (c) => {
       .prepare('SELECT token, revoked, created_at FROM page_shares WHERE page_id = ? AND revoked = 0')
       .bind(pageId)
       .first();
-    if (!row) return c.json({ error: 'Sin share activo' }, 404);
+    if (!row) return c.json({ error: 'No active share' }, 404);
     return c.json({ ...row, revoked: Boolean(row.revoked) });
   } catch (err: any) {
     console.error('Error in GET /pages/:id/share:', err);
@@ -747,6 +751,11 @@ app.post('/pages/:id/duplicate', async (c) => {
   return c.json({ page: normalizePage(page), copiedBlocks: blocks.length });
 });
 
+// Can `parentId` hold a page? It must exist and not be in Trash.
+async function isLivePage(db: D1Database, parentId: string): Promise<boolean> {
+  return Boolean(await db.prepare('SELECT id FROM pages WHERE id = ? AND deleted_at IS NULL').bind(parentId).first());
+}
+
 // 2. POST /api/pages
 app.post('/pages', async (c) => {
   const body = await c.req.json();
@@ -755,6 +764,9 @@ app.post('/pages', async (c) => {
   const icon = typeof body.icon === 'string' ? body.icon.slice(0, 32) : '📄';
   const parent_id = typeof body.parent_id === 'string' ? body.parent_id : null;
   const position = Number.isFinite(body.position) ? Number(body.position) : 0;
+  if (parent_id !== null && !(await isLivePage(c.env.DB, parent_id))) {
+    return c.json({ error: 'Parent page not found' }, 400);
+  }
 
   await c.env.DB.prepare(
     'INSERT INTO pages (id, title, icon, parent_id, position) VALUES (?1, ?2, ?3, ?4, ?5)'
@@ -778,6 +790,9 @@ app.post('/pages/import', async (c) => {
 
   const safeTitle = typeof title === 'string' ? title.slice(0, 500) : 'Imported';
   const safeParent = typeof parent_id === 'string' ? parent_id : null;
+  if (safeParent !== null && !(await isLivePage(c.env.DB, safeParent))) {
+    return c.json({ error: 'Parent page not found' }, 400);
+  }
 
   const { blocks, detectedTitle } = parseMarkdownToBlocks(
     typeof markdown === 'string' ? markdown : '',
@@ -850,6 +865,14 @@ app.put('/pages/:id', async (c) => {
   // Pages in Trash are read-only until restored.
   const existing: any = await c.env.DB.prepare('SELECT deleted_at FROM pages WHERE id = ?').bind(id).first();
   if (!existing || existing.deleted_at) return c.json({ error: 'Not found' }, 404);
+  if (typeof body.parent_id === 'string') {
+    if (!(await isLivePage(c.env.DB, body.parent_id))) return c.json({ error: 'Parent page not found' }, 400);
+    // Moving a page inside itself or one of its subpages would detach the
+    // whole branch from the tree.
+    if ((await collectDescendantPageIds(c, id)).includes(body.parent_id)) {
+      return c.json({ error: 'A page cannot be moved inside itself' }, 400);
+    }
+  }
 
   const updates: string[] = [];
   const params: any[] = [];
@@ -912,12 +935,8 @@ app.get('/pages/:id/cascade-count', async (c) => {
   const id = c.req.param('id');
   const pageIds = await collectDescendantPageIds(c, id);
   if (pageIds.length === 0) return c.json({ pages: 0, blocks: 0 });
-  const placeholders = pageIds.map(() => '?').join(',');
-  const row = await c.env.DB
-    .prepare(`SELECT COUNT(*) AS n FROM blocks WHERE page_id IN (${placeholders})`)
-    .bind(...pageIds)
-    .first<{ n: number }>();
-  return c.json({ pages: pageIds.length, blocks: row?.n ?? 0 });
+  const counts = await selectIn(c.env.DB, 'SELECT COUNT(*) AS n FROM blocks WHERE page_id IN', pageIds);
+  return c.json({ pages: pageIds.length, blocks: counts.reduce((sum, row) => sum + row.n, 0) });
 });
 
 // BFS over parent_id to collect all descendants (including the root).
@@ -929,6 +948,8 @@ async function collectDescendantPageIds(
 ): Promise<string[]> {
   const result: string[] = [];
   const queue: string[] = [rootId];
+  // Guards against a parent_id cycle, which would otherwise never end.
+  const seen = new Set<string>(queue);
   const childrenSql = liveOnly
     ? 'SELECT id FROM pages WHERE parent_id = ? AND deleted_at IS NULL'
     : 'SELECT id FROM pages WHERE parent_id = ?';
@@ -939,7 +960,11 @@ async function collectDescendantPageIds(
       .prepare(childrenSql)
       .bind(current)
       .all<{ id: string }>();
-    for (const r of results) queue.push(r.id);
+    for (const r of results) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      queue.push(r.id);
+    }
   }
   return result;
 }
@@ -994,6 +1019,31 @@ app.post('/pages/:pageId/blocks', async (c) => {
 
   const block: any = await c.env.DB.prepare('SELECT * FROM blocks WHERE id = ?').bind(id).first();
   return c.json({ block: normalizeBlock(block) });
+});
+
+// 9. PUT /api/blocks/reorder
+// Registered before `/blocks/:id`: the first matching route wins, so after it
+// "reorder" would be read as a block id and the new order silently dropped.
+app.put('/blocks/reorder', async (c) => {
+  const body = await c.req.json();
+  const blocks = Array.isArray(body.blocks) ? body.blocks as { id: unknown; position: unknown }[] : [];
+  const safe = blocks
+    .filter(b => b && typeof b === 'object' && typeof b.id === 'string' && Number.isFinite(b.position))
+    .map(b => ({ id: b.id as string, position: Number(b.position) }));
+  
+  try {
+    const statements = safe.map(block => 
+      c.env.DB.prepare('UPDATE blocks SET position = ?1, updated_at = datetime(\'now\') WHERE id = ?2')
+        .bind(block.position, block.id)
+    );
+    
+    if (statements.length > 0) {
+      await runBatches(c.env.DB, statements);
+    }
+    return c.json({ success: true });
+  } catch (e) {
+    return c.json({ success: false, error: String(e) }, 500);
+  }
 });
 
 // 7. PUT /api/blocks/:id
@@ -1083,47 +1133,25 @@ app.delete('/blocks/:id', async (c) => {
   return c.json({ success: true });
 });
 
-// 9. PUT /api/blocks/reorder
-app.put('/blocks/reorder', async (c) => {
-  const body = await c.req.json();
-  const blocks = Array.isArray(body.blocks) ? body.blocks as { id: unknown; position: unknown }[] : [];
-  const safe = blocks
-    .filter(b => b && typeof b === 'object' && typeof b.id === 'string' && Number.isFinite(b.position))
-    .map(b => ({ id: b.id as string, position: Number(b.position) }));
-  
-  try {
-    const statements = safe.map(block => 
-      c.env.DB.prepare('UPDATE blocks SET position = ?1, updated_at = datetime(\'now\') WHERE id = ?2')
-        .bind(block.position, block.id)
-    );
-    
-    if (statements.length > 0) {
-      await c.env.DB.batch(statements);
-    }
-    return c.json({ success: true });
-  } catch (e) {
-    return c.json({ success: false, error: String(e) }, 500);
-  }
-});
-
 // 9b. GET /api/search — global search by pages and block content
 app.get('/search', async (c) => {
   const q = (c.req.query('q') || '').trim();
   if (!q) return c.json({ results: [] });
 
-  const pattern = `%${q}%`;
+  // instr() instead of LIKE: % and _ are matched literally, and D1 rejects LIKE
+  // patterns over 50 bytes. lower() keeps the same ASCII case-insensitivity.
 
   const { results: matchedPages } = await c.env.DB.prepare(
-    'SELECT id, title, icon, updated_at FROM pages WHERE title LIKE ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 10'
-  ).bind(pattern).all();
+    'SELECT id, title, icon, updated_at FROM pages WHERE instr(lower(title), lower(?)) > 0 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 10'
+  ).bind(q).all();
 
   const { results: matchedBlocks } = await c.env.DB.prepare(
     `SELECT b.id, b.page_id, b.content, b.type, b.updated_at, p.title as page_title, p.icon as page_icon
      FROM blocks b
      JOIN pages p ON b.page_id = p.id
-     WHERE b.content LIKE ? AND b.type NOT IN ('divider', 'subpage') AND p.deleted_at IS NULL
+     WHERE instr(lower(b.content), lower(?)) > 0 AND b.type NOT IN ('divider', 'subpage') AND p.deleted_at IS NULL
      ORDER BY b.updated_at DESC LIMIT 25`
-  ).bind(pattern).all();
+  ).bind(q).all();
 
   const results: any[] = [];
 

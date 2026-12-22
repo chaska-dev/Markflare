@@ -53,10 +53,13 @@ export async function sha256Hex(input: string): Promise<string> {
 }
 
 // Constant-time comparison: prevents timing attacks on the bearer token and
-// on the credentials. Both inputs must be the same length.
+// on the credentials. Lengths are compared in bytes, not characters: with
+// accented input they differ, and crypto.timingSafeEqual throws on a mismatch.
 export function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export async function issueToken(
@@ -120,8 +123,8 @@ export function checkRate(ip: string): boolean {
   return true;
 }
 
+// X-Forwarded-For is ignored on purpose: nothing trusted sits in front of this
+// server, so a client could send a new value per attempt and skip the limit.
 export function clientIp(req: any): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.length) return xff.split(',')[0].trim();
   return req.ip || req.socket?.remoteAddress || 'unknown';
 }

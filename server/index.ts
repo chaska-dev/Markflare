@@ -27,13 +27,14 @@ import {
 const STORED_FILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 import { parseMarkdownToBlocks, blocksToMarkdown } from './shared/markdown';
 import { serializeBlockProps } from './shared/blockProps';
+import { clampTokenDays, tokenPreview } from './shared/apiTokens';
 import { fetchLinkPreview, LinkPreviewError } from './shared/linkPreview';
 import { requestOnce as previewRequest } from './linkFetch';
 
 // Bootstrap
 
-const authEnv = loadAuthEnv();
-if (!authEnv) {
+const loadedAuthEnv = loadAuthEnv();
+if (!loadedAuthEnv) {
   console.error('[server] Missing AUTH_USERNAME / AUTH_PASSWORD / AUTH_SECRET.');
   console.error('[server] Create a .dev.vars in the project root with:');
   console.error('  AUTH_USERNAME=admin');
@@ -41,6 +42,8 @@ if (!authEnv) {
   console.error('  AUTH_SECRET=any-long-string-here');
   process.exit(1);
 }
+// Re-bound so functions declared below see the non-null type.
+const authEnv: AuthEnv = loadedAuthEnv;
 
 const migResult = runMigrations();
 if (migResult.applied.length > 0) {
@@ -113,6 +116,11 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
         return res.status(401).json({ error: 'Token has been revoked' });
       }
     }
+    // API tokens are handed to external tools: they must not be able to mint new
+    // tokens (which would outlive their own revocation) or revoke other ones.
+    if (v.isApi && req.originalUrl.toLowerCase().startsWith('/api/auth/token')) {
+      return res.status(403).json({ error: 'API tokens cannot manage tokens' });
+    }
     next();
   }).catch(() => res.status(401).json({ error: 'Unauthorized' }));
 }
@@ -147,13 +155,14 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 // POST /api/auth/token — generates a dedicated long-lived token for MCP / external tools
 app.post('/api/auth/token', requireAuth, async (req: Request, res: Response) => {
   const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 100) : 'MCP Token';
-  const expiresInDays = Number(req.body?.expiresInDays) || 365;
+  const expiresInDays = clampTokenDays(req.body?.expiresInDays);
   const ttlMs = expiresInDays * 24 * 60 * 60 * 1000;
   const id = crypto.randomUUID();
   const { token, expiresAt } = await issueToken(authEnv.username, authEnv.secret, ttlMs, id);
-  db.prepare('INSERT INTO api_tokens (id, name, token, expires_at) VALUES (?, ?, ?, ?)').run(id, name, token, expiresAt);
-  const row: any = db.prepare('SELECT id, name, token, created_at, expires_at FROM api_tokens WHERE id = ?').get(id);
-  return res.json({ id: row.id, name: row.name, token: row.token, expiresAt: row.expires_at, createdAt: row.created_at });
+  db.prepare('INSERT INTO api_tokens (id, name, token, expires_at) VALUES (?, ?, ?, ?)').run(id, name, tokenPreview(token), expiresAt);
+  const row: any = db.prepare('SELECT id, name, created_at, expires_at FROM api_tokens WHERE id = ?').get(id);
+  // The only time the full token is available: the table keeps just its preview.
+  return res.json({ id: row.id, name: row.name, token, expiresAt: row.expires_at, createdAt: row.created_at });
 });
 
 // GET /api/auth/tokens — lists all active API tokens
@@ -162,7 +171,7 @@ app.get('/api/auth/tokens', requireAuth, (req: Request, res: Response) => {
   const tokens = rows.map(r => ({
     id: r.id,
     name: r.name,
-    tokenPreview: r.token.length > 24 ? `${r.token.slice(0, 12)}...${r.token.slice(-8)}` : r.token,
+    tokenPreview: tokenPreview(r.token),
     createdAt: r.created_at,
     expiresAt: r.expires_at,
   }));
@@ -512,6 +521,11 @@ app.post('/api/pages/:id/duplicate', (req, res) => {
   res.json({ page: normalizePage(page as Row), copiedBlocks: blocks.length });
 });
 
+// Can `parentId` hold a page? It must exist and not be in Trash.
+function isLivePage(parentId: string): boolean {
+  return Boolean(db.prepare('SELECT id FROM pages WHERE id = ? AND deleted_at IS NULL').get(parentId));
+}
+
 // 2. POST /api/pages
 app.post('/api/pages', (req, res) => {
   const body = req.body || {};
@@ -520,6 +534,9 @@ app.post('/api/pages', (req, res) => {
   const icon = typeof body.icon === 'string' ? body.icon.slice(0, 32) : '📄';
   const parent_id = typeof body.parent_id === 'string' ? body.parent_id : null;
   const position = Number.isFinite(body.position) ? Number(body.position) : 0;
+  if (parent_id !== null && !isLivePage(parent_id)) {
+    return res.status(400).json({ error: 'Parent page not found' });
+  }
 
   const insertPage = db.prepare(
     'INSERT INTO pages (id, title, icon, parent_id, position) VALUES (?, ?, ?, ?, ?)'
@@ -542,6 +559,9 @@ app.post('/api/pages/import', (req, res) => {
   const markdown = typeof body.markdown === 'string' ? body.markdown : '';
   const safeTitle = typeof body.title === 'string' ? body.title.slice(0, 500) : 'Imported';
   const safeParent = typeof body.parent_id === 'string' ? body.parent_id : null;
+  if (safeParent !== null && !isLivePage(safeParent)) {
+    return res.status(400).json({ error: 'Parent page not found' });
+  }
 
   const { blocks, detectedTitle } = parseMarkdownToBlocks(markdown, safeTitle);
   const pageTitle = detectedTitle || safeTitle || 'Imported';
@@ -563,7 +583,7 @@ app.post('/api/pages/import', (req, res) => {
   const page: any = normalizePage(db.prepare('SELECT * FROM pages WHERE id = ?').get(id) as Row);
   const insertedBlocks = db.prepare(
     'SELECT * FROM blocks WHERE page_id = ? ORDER BY position ASC'
-  ).all(id).map(normalizeBlock);
+  ).all(id).map(b => normalizeBlock(b as Row));
   page.blocks = insertedBlocks;
   res.json({ page });
 });
@@ -579,7 +599,7 @@ app.get('/api/pages/:id', (req, res) => {
   }
   const blocks = db.prepare(
     'SELECT * FROM blocks WHERE page_id = ? ORDER BY position ASC'
-  ).all(id).map(normalizeBlock);
+  ).all(id).map(b => normalizeBlock(b as Row));
   res.json({ page: { ...normalizePage(page), blocks } });
 });
 
@@ -603,6 +623,14 @@ app.put('/api/pages/:id', (req, res) => {
   // Pages in Trash are read-only until restored.
   const existing: any = db.prepare('SELECT deleted_at FROM pages WHERE id = ?').get(id);
   if (!existing || existing.deleted_at) return res.status(404).json({ error: 'Not found' });
+  if (typeof body.parent_id === 'string') {
+    if (!isLivePage(body.parent_id)) return res.status(400).json({ error: 'Parent page not found' });
+    // Moving a page inside itself or one of its subpages would detach the
+    // whole branch from the tree.
+    if (collectDescendantPageIds(id).includes(body.parent_id)) {
+      return res.status(400).json({ error: 'A page cannot be moved inside itself' });
+    }
+  }
   const updates: string[] = [];
   const params: any[] = [];
   if (typeof body.title === 'string') { updates.push('title = ?'); params.push(body.title.slice(0, 500)); }
@@ -670,6 +698,8 @@ app.get('/api/pages/:id/cascade-count', (req, res) => {
 function collectDescendantPageIds(rootId: string, liveOnly = false): string[] {
   const result: string[] = [];
   const queue: string[] = [rootId];
+  // Guards against a parent_id cycle, which would otherwise never end.
+  const seen = new Set<string>(queue);
   const getChildren = db.prepare(
     liveOnly ? 'SELECT id FROM pages WHERE parent_id = ? AND deleted_at IS NULL' : 'SELECT id FROM pages WHERE parent_id = ?'
   );
@@ -677,7 +707,11 @@ function collectDescendantPageIds(rootId: string, liveOnly = false): string[] {
     const current = queue.shift()!;
     result.push(current);
     const kids = getChildren.all(current) as { id: string }[];
-    for (const k of kids) queue.push(k.id);
+    for (const k of kids) {
+      if (seen.has(k.id)) continue;
+      seen.add(k.id);
+      queue.push(k.id);
+    }
   }
   return result;
 }
@@ -709,8 +743,30 @@ app.post('/api/pages/:pageId/blocks', (req, res) => {
     'INSERT INTO blocks (id, page_id, type, content, position, parent_id, language, props) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).run(id, pageId, type, content, position, parent_id, language, props);
 
-  const block = db.prepare('SELECT * FROM blocks WHERE id = ?').get(id);
+  const block = db.prepare('SELECT * FROM blocks WHERE id = ?').get(id) as Row | undefined;
   res.json({ block: normalizeBlock(block) });
+});
+
+// 9. PUT /api/blocks/reorder
+// Registered before `/blocks/:id`: the first matching route wins, so after it
+// "reorder" would be read as a block id and the new order silently dropped.
+app.put('/api/blocks/reorder', (req, res) => {
+  const body = req.body || {};
+  const list: any[] = Array.isArray(body.blocks) ? body.blocks : [];
+  const safe = list
+    .filter((b: any) => b && typeof b === 'object' && typeof b.id === 'string' && Number.isFinite(b.position))
+    .map((b: any) => ({ id: b.id, position: Number(b.position) }));
+
+  try {
+    const stmt = db.prepare('UPDATE blocks SET position = ?, updated_at = datetime(\'now\') WHERE id = ?');
+    const tx = db.transaction(() => {
+      for (const b of safe) stmt.run(b.position, b.id);
+    });
+    tx();
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(500).json({ success: false, error: String(e?.message || e) });
+  }
 });
 
 // 7. PUT /api/blocks/:id
@@ -750,7 +806,7 @@ app.put('/api/blocks/:id', (req, res) => {
     db.prepare(`UPDATE blocks SET ${updates.join(', ')} WHERE id = ?`).run(...params);
   }
 
-  const block = db.prepare('SELECT * FROM blocks WHERE id = ?').get(id);
+  const block = db.prepare('SELECT * FROM blocks WHERE id = ?').get(id) as Row | undefined;
   res.json({ block: normalizeBlock(block) });
 });
 
@@ -783,44 +839,25 @@ app.delete('/api/blocks/:id', (req, res) => {
   return res.json({ success: true });
 });
 
-// 9. PUT /api/blocks/reorder
-app.put('/api/blocks/reorder', (req, res) => {
-  const body = req.body || {};
-  const list: any[] = Array.isArray(body.blocks) ? body.blocks : [];
-  const safe = list
-    .filter((b: any) => b && typeof b === 'object' && typeof b.id === 'string' && Number.isFinite(b.position))
-    .map((b: any) => ({ id: b.id, position: Number(b.position) }));
-
-  try {
-    const stmt = db.prepare('UPDATE blocks SET position = ?, updated_at = datetime(\'now\') WHERE id = ?');
-    const tx = db.transaction(() => {
-      for (const b of safe) stmt.run(b.position, b.id);
-    });
-    tx();
-    res.json({ success: true });
-  } catch (e: any) {
-    res.status(500).json({ success: false, error: String(e?.message || e) });
-  }
-});
-
 // 9b. GET /api/search — global search by pages and block content.
 app.get('/api/search', requireAuth, (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.json({ results: [] });
 
-  const pattern = `%${q}%`;
+  // instr() instead of LIKE: % and _ are matched literally. Mirrors the Hono
+  // backend, where D1 also rejects LIKE patterns over 50 bytes.
 
   const matchedPages: any[] = db.prepare(
-    'SELECT id, title, icon, updated_at FROM pages WHERE title LIKE ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 10'
-  ).all(pattern);
+    'SELECT id, title, icon, updated_at FROM pages WHERE instr(lower(title), lower(?)) > 0 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 10'
+  ).all(q);
 
   const matchedBlocks: any[] = db.prepare(
     `SELECT b.id, b.page_id, b.content, b.type, b.updated_at, p.title as page_title, p.icon as page_icon
      FROM blocks b
      JOIN pages p ON b.page_id = p.id
-     WHERE b.content LIKE ? AND b.type NOT IN ('divider', 'subpage') AND p.deleted_at IS NULL
+     WHERE instr(lower(b.content), lower(?)) > 0 AND b.type NOT IN ('divider', 'subpage') AND p.deleted_at IS NULL
      ORDER BY b.updated_at DESC LIMIT 25`
-  ).all(pattern);
+  ).all(q);
 
   const results: any[] = [];
 
@@ -944,6 +981,9 @@ app.get('/api/files/:id', (req, res) => {
 // Listen
 
 const PORT = Number(process.env.PORT) || 3000;
-app.listen(PORT, () => {
+// Loopback only: this server is for local development. Set MARKFLARE_HOST (e.g.
+// 0.0.0.0) to reach it from other machines.
+const HOST = process.env.MARKFLARE_HOST || '127.0.0.1';
+app.listen(PORT, HOST, () => {
   console.log(`[server] http://localhost:${PORT} (auth: ${authEnv.username}/***)`);
 });

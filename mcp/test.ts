@@ -6,7 +6,7 @@ import * as path from 'node:path';
 async function runMcpSession() {
   console.log('Starting Markflare MCP test suite...\n');
 
-  const child = spawn('npx.cmd', ['tsx', 'mcp/index.ts'], {
+  const child = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['tsx', 'mcp/index.ts'], {
     cwd: process.cwd(),
     stdio: ['pipe', 'pipe', 'inherit'],
     shell: true,
@@ -38,8 +38,14 @@ async function runMcpSession() {
 
   function sendRequest(method: string, params: any = {}): Promise<any> {
     const id = messageId++;
-    return new Promise((resolve) => {
-      pendingRequests.set(id, resolve);
+    return new Promise((resolve, reject) => {
+      // A tool reports its failure inside a normal response, so without this check
+      // the suite would pass with every call failing.
+      pendingRequests.set(id, (res) => {
+        if (res.error) reject(new Error(`${method}: ${res.error.message}`));
+        else if (res.result?.isError) reject(new Error(`${params.name}: ${res.result.content?.[0]?.text}`));
+        else resolve(res);
+      });
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
   }
