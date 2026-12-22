@@ -1,0 +1,23 @@
+# Cloudflare Workers configuration. The file is not called wrangler.toml because
+# a Cloudflare Pages project connected to this repo would read that name.
+name = "markflare"
+main = "worker/index.ts"
+compatibility_date = "2024-09-01"
+
+[assets]
+directory = "dist"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "markflare-db"
+# Keep this line: without an id, Wrangler may create a new, empty database.
+database_id = "PASTE-YOUR-D1-DATABASE-ID"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "markflare-files"
+
+[observability]
+enabled = true

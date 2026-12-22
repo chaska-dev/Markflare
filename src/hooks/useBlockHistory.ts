@@ -3,6 +3,7 @@ import type React from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import { Block } from '../types';
 import { api } from '../api/client';
+import { blockSaves } from '../utils/blockSaves';
 import {
   BlockPatch,
   Change,
@@ -45,7 +46,6 @@ interface Deps {
   pageId: string;
   blocksRef: MutableRefObject<Block[]>;
   setBlocks: Dispatch<SetStateAction<Block[]>>;
-  updaterRef: MutableRefObject<{ flush: () => void } | null>;
   inflightCreatesRef: MutableRefObject<Map<string, Promise<Block | null>>>;
   discardJob: (id: string) => void;
   // Ids in the order they are shown (collapsed subtrees left out).
@@ -198,8 +198,7 @@ export function useBlockHistory(deps: Deps): BlockHistory {
     const base = baselinesRef.current.get(id);
     if (!base) return;
     baselinesRef.current.delete(id);
-    // The debounced updater remembers a single call: save what is pending.
-    d.current.updaterRef.current?.flush();
+    blockSaves.flush();
     snapshotContent(id, base);
     // A table cell commits its text in its own blur handler, which lands after
     // this one.
@@ -242,7 +241,7 @@ export function useBlockHistory(deps: Deps): BlockHistory {
 
   // Position-only changes of several blocks go out in one reorder request.
   const sendPatches = async (items: { id: string; patch: BlockPatch }[]) => {
-    d.current.updaterRef.current?.flush();
+    blockSaves.flush();
     const ready: { real: string; patch: BlockPatch }[] = [];
     const waited: { id: string; patch: BlockPatch }[] = [];
     for (const { id, patch } of items) {
@@ -261,19 +260,11 @@ export function useBlockHistory(deps: Deps): BlockHistory {
     const positionOnly = ready.filter(r => Object.keys(r.patch).every(k => k === 'position'));
     const batched = positionOnly.length > 1 ? new Set(positionOnly) : new Set<typeof ready[number]>();
     if (batched.size > 0) {
-      try {
-        await api.blocks.reorder(positionOnly.map(r => ({ id: r.real, position: r.patch.position as number })));
-      } catch (e) {
-        console.error('Failed to reorder blocks', e);
-      }
+      await blockSaves.savePositions(positionOnly.map(r => ({ id: r.real, position: r.patch.position as number })));
     }
     for (const r of ready) {
       if (batched.has(r)) continue;
-      try {
-        await api.blocks.update(r.real, r.patch);
-      } catch (e) {
-        console.error('Failed to update block', e);
-      }
+      await blockSaves.save(r.real, r.patch);
     }
     // A block that was still being created is replaced by the server's copy
     // when the create finishes, which would undo the local change.
@@ -285,7 +276,7 @@ export function useBlockHistory(deps: Deps): BlockHistory {
     const alive = () => genRef.current === gen;
     const { pageId } = d.current;
     const plan = planApply(changes, resolveId);
-    d.current.updaterRef.current?.flush();
+    blockSaves.flush();
     const touched: string[] = [];
 
     // 1. Create, parents before children. Each level only depends on the
@@ -309,7 +300,7 @@ export function useBlockHistory(deps: Deps): BlockHistory {
             const exists = made.some(b => b.id === parentLogical) || blocks().some(b => b.id === parentLogical);
             parentId = exists ? await serverId(parentLogical) : null;
           }
-          const res = await api.blocks.create(pageId, {
+          const res = await blockSaves.create(pageId, {
             type: snap.type,
             content: snap.content,
             position: snap.position,
@@ -320,7 +311,9 @@ export function useBlockHistory(deps: Deps): BlockHistory {
           let saved = res.block;
           // create() doesn't take these two.
           if (snap.checked || snap.collapsed) {
-            saved = (await api.blocks.update(saved.id, { checked: snap.checked, collapsed: snap.collapsed })).block;
+            const extra = { checked: snap.checked, collapsed: snap.collapsed };
+            void blockSaves.save(saved.id, extra);
+            saved = { ...saved, ...extra };
           }
           aliasesRef.current.set(logical, saved.id);
           made.push({ ...saved, parent_id: saved.parent_id ?? null, collapsed: saved.collapsed ?? false, props: saved.props ?? {} });
@@ -362,15 +355,19 @@ export function useBlockHistory(deps: Deps): BlockHistory {
       }
       const gone = new Set(ids);
       d.current.setBlocks(prev => prev.filter(b => !gone.has(resolveId(b.id))));
+      // The ids are looked up before going on: an undo gives these blocks new
+      // ones, which must not be deleted.
+      const targets: { real: string; keepFile: boolean }[] = [];
       for (const snap of plan.deletes) {
         const real = await serverId(snap.id);
-        if (!real) continue;
-        try {
-          await api.blocks.delete(real, { keepFile: snap.type === 'image' || snap.type === 'file' });
-        } catch (e) {
-          console.error('Failed to delete block', e);
-        }
+        if (real) targets.push({ real, keepFile: snap.type === 'image' || snap.type === 'file' });
       }
+      // Not awaited: while the server can't be reached, undo keeps working.
+      void (async () => {
+        for (const { real, keepFile } of targets) {
+          await blockSaves.remove(real, { keepFile }).catch(e => console.error('Failed to delete block', e));
+        }
+      })();
     }
     return touched;
   };

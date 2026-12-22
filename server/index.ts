@@ -53,7 +53,7 @@ if (migResult.skipped.length > 0) {
   console.log(`[server] migrations already applied: ${migResult.skipped.join(', ')}`);
 }
 
-// Upload size cap, same as the Hono backend (functions/api/[[route]].ts) and
+// Upload size cap, same as the Hono backend (worker/api.ts) and
 // the client-side check.
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 

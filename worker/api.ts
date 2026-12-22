@@ -1,0 +1,1356 @@
+import { Hono } from 'hono';
+import type { Context } from 'hono';
+import { parseMarkdownToBlocks, blocksToMarkdown } from '../server/shared/markdown';
+import { parseBlockProps, serializeBlockProps } from '../server/shared/blockProps';
+import { clampTokenDays, tokenPreview, SCRUB_TOKENS_SQL } from '../server/shared/apiTokens';
+import {
+  fetchLinkPreview,
+  LinkPreviewError,
+  PreviewHop,
+  PREVIEW_MAX_BYTES,
+  PREVIEW_USER_AGENT,
+} from '../server/shared/linkPreview';
+
+type Bindings = {
+  DB: D1Database;
+  BUCKET?: R2Bucket;
+  AUTH_USERNAME: string;
+  AUTH_PASSWORD: string;
+  AUTH_SECRET: string;
+};
+
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+const LOGIN_RATE_WINDOW_MS = 60 * 1000; // 1-minute window
+const LOGIN_RATE_MAX = 5; // max 5 attempts / min / IP
+
+// An image/file block points at its upload through `content`, but that column
+// can also hold an http(s) URL or a data: URI. Only a bare UUID is a storage
+// key — never treat anything else as one.
+const STORED_FILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Upload size cap. The local Express server (server/index.ts) mirrors it, and
+// the client checks the same number before it starts an upload.
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+// GET /files/:id is public (share links render images) and answers from the
+// app's own origin, so whatever content type was uploaded must never be able
+// to run script there (an uploaded .html or .svg could read `auth_token` from
+// localStorage). Only these raster/media types are shown inline; everything
+// else is forced to download.
+const INLINE_SAFE_TYPES = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif',
+  'video/mp4', 'video/webm',
+  'audio/mpeg', 'audio/ogg', 'audio/wav',
+  'application/pdf',
+]);
+
+// RFC 5987 value: encodeURIComponent leaves ' ( ) * unescaped, which are not
+// allowed in an ext-value.
+function encodeContentDispositionName(name: string): string {
+  return encodeURIComponent(name).replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+
+// In-memory per-instance rate limit. Not perfect at global scale (Workers
+// don't share state across isolates) but serves as base defense against
+// casual brute force for a personal app. Production multi-tenant should
+// move this to Durable Storage or KV.
+const loginAttempts = new Map<string, number[]>();
+
+function clientIp(c: Context): string {
+  return (
+    c.req.header('cf-connecting-ip') ||
+    c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'unknown'
+  );
+}
+
+function checkRate(ip: string): boolean {
+  const now = Date.now();
+  const windowStart = now - LOGIN_RATE_WINDOW_MS;
+  const arr = (loginAttempts.get(ip) || []).filter(t => t > windowStart);
+  if (arr.length >= LOGIN_RATE_MAX) {
+    loginAttempts.set(ip, arr);
+    return false;
+  }
+  arr.push(now);
+  loginAttempts.set(ip, arr);
+  return true;
+}
+
+// Is `candidate` a descendant of `ancestor` in the same page's block tree?
+// Used to reject reparentings that would create cycles (moving a block
+// inside one of its own children). Capped at 64 hops for safety.
+async function isDescendantBlock(db: D1Database, candidate: string, ancestor: string): Promise<boolean> {
+  let current: string | null = candidate;
+  for (let i = 0; i < 64; i++) {
+    if (!current) return false;
+    if (current === ancestor) return true;
+    const row: any = await db.prepare('SELECT parent_id FROM blocks WHERE id = ?').bind(current).first();
+    if (!row) return false;
+    current = row.parent_id || null;
+  }
+  return false;
+}
+
+// Normalize a block read from D1: convert `checked` and `collapsed` to boolean, parse
+// `props` (JSON text) into an object, leave `parent_id` as-is (string or
+// null). Used in every route that returns a block to the frontend.
+function normalizeBlock(b: any): any {
+  if (!b) return b;
+  return { ...b, checked: Boolean(b.checked), collapsed: Boolean(b.collapsed), props: parseBlockProps(b.props) };
+}
+
+// Normalize a page read from D1: the 0/1 flags become booleans so the API
+// returns the same shape as the local Express backend (server/db.ts).
+function normalizePage(p: any): any {
+  if (!p) return p;
+  return {
+    ...p,
+    is_favorite: Boolean(p.is_favorite),
+    full_width: Boolean(p.full_width),
+    is_project: Boolean(p.is_project),
+  };
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const data = new TextEncoder().encode(input);
+  const hash = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hash))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+// Constant-time comparison: prevents timing attacks on the bearer token.
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function issueToken(
+  username: string,
+  secret: string,
+  ttlMs: number = TOKEN_TTL_MS,
+  tokenId?: string
+): Promise<{ token: string; expiresAt: number }> {
+  const expiresAt = Date.now() + ttlMs;
+  const payload = tokenId ? `${username}:${expiresAt}:api:${tokenId}` : `${username}:${expiresAt}`;
+  const sig = await sha256Hex(`${payload}:${secret}`);
+  // token = base64(payload).sig — payload encodes the expiry inside the token itself.
+  const b64 = btoa(payload);
+  return { token: `${b64}.${sig}`, expiresAt };
+}
+
+// Markdown → blocks parser. Imported from server/shared/markdown so the
+// Cloudflare Pages backend and the local Express backend share the same
+// implementation.
+
+async function verifyToken(
+  token: string,
+  username: string,
+  secret: string
+): Promise<{ ok: boolean; expired?: boolean; isApi?: boolean; tokenId?: string }> {
+  const idx = token.lastIndexOf('.');
+  if (idx <= 0) return { ok: false };
+  const b64 = token.slice(0, idx);
+  const sig = token.slice(idx + 1);
+  let payload: string;
+  try {
+    payload = atob(b64);
+  } catch {
+    return { ok: false };
+  }
+  // Recompute the expected sig and compare in constant time.
+  const expectedSig = await sha256Hex(`${payload}:${secret}`);
+  if (!timingSafeEqual(sig, expectedSig)) return { ok: false };
+  const parts = payload.split(':');
+  if (parts.length < 2) return { ok: false };
+  const userPart = parts[0];
+  if (!timingSafeEqual(userPart, username)) return { ok: false };
+  const expStr = parts[1];
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp)) return { ok: false };
+  if (Date.now() >= exp) return { ok: false, expired: true };
+  const isApi = parts[2] === 'api';
+  const tokenId = isApi ? parts[3] : undefined;
+  return { ok: true, isApi, tokenId };
+}
+
+function requireEnv(c: Context<{ Bindings: Bindings }>): { username: string; password: string; secret: string } | null {
+  const { AUTH_USERNAME, AUTH_PASSWORD, AUTH_SECRET } = c.env;
+  if (!AUTH_USERNAME || !AUTH_PASSWORD || !AUTH_SECRET) {
+    console.error('Auth env vars missing: AUTH_USERNAME/AUTH_PASSWORD/AUTH_SECRET must be set');
+    return null;
+  }
+  return { username: AUTH_USERNAME, password: AUTH_PASSWORD, secret: AUTH_SECRET };
+}
+
+const app = new Hono<{ Bindings: Bindings }>().basePath('/api');
+
+let schemaInitialized = false;
+
+// Ensure the necessary tables exist in Cloudflare D1 (files, workspace,
+// page_shares) even if the remote migrations weren't run manually with
+// wrangler.
+async function ensureSchema(db: D1Database) {
+  if (schemaInitialized) return;
+  try {
+    // One statement each: D1's exec() treats every line as a separate query, so
+    // multi-line SQL always failed there.
+    await db.batch([
+      `CREATE TABLE IF NOT EXISTS files (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        storage TEXT NOT NULL DEFAULT 'r2',
+        page_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE SET NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_files_page ON files(page_id)`,
+      `CREATE TABLE IF NOT EXISTS workspace (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        name TEXT NOT NULL DEFAULT 'My Workspace',
+        icon TEXT NOT NULL DEFAULT '📋',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
+      `INSERT OR IGNORE INTO workspace (id, name, icon) VALUES (1, 'My Workspace', '📋')`,
+      `CREATE TABLE IF NOT EXISTS page_shares (
+        page_id TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_page_shares_token ON page_shares(token)`,
+      `CREATE TABLE IF NOT EXISTS api_tokens (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL DEFAULT 'MCP Token',
+        token TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        expires_at INTEGER NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_api_tokens_id ON api_tokens(id)`,
+      SCRUB_TOKENS_SQL,
+    ].map(sql => db.prepare(sql)));
+    schemaInitialized = true;
+  } catch (err) {
+    console.error('[db] ensureSchema error:', err);
+  }
+}
+
+// D1 enforces foreign keys on every query by default (unlike plain SQLite), so
+// no PRAGMA is needed here.
+app.use('*', async (c, next) => {
+  if (c.env?.DB) {
+    await ensureSchema(c.env.DB);
+  }
+  await next();
+});
+
+// CORS: same-origin by default. In Pages the frontend and /api live on the
+// same host, so cross-origin isn't needed. If you ever open a separate
+// frontend, set ALLOWED_ORIGIN in env vars and add it to the allow-list.
+app.use('*', async (c, next) => {
+  const origin = c.req.header('Origin');
+  if (origin) {
+    // Only allow same-origin (same host) or none.
+    try {
+      const reqUrl = new URL(c.req.url);
+      const originUrl = new URL(origin);
+      if (originUrl.host === reqUrl.host) {
+        c.res.headers.set('Access-Control-Allow-Origin', origin);
+        c.res.headers.set('Vary', 'Origin');
+      }
+    } catch {
+      // invalid origin, ignore
+    }
+  }
+  await next();
+});
+
+app.post('/auth/login', async (c) => {
+  const env = requireEnv(c);
+  if (!env) return c.json({ error: 'Service unavailable' }, 503);
+
+  const ip = clientIp(c);
+  if (!checkRate(ip)) {
+    return c.json({ error: 'Too many attempts. Try again later.' }, 429);
+  }
+
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid body' }, 400);
+  }
+  if (!body || typeof body !== 'object') return c.json({ error: 'Invalid body' }, 400);
+
+  const { username, password } = body as Record<string, unknown>;
+  if (typeof username !== 'string' || typeof password !== 'string') {
+    return c.json({ error: 'Invalid credentials' }, 400);
+  }
+  if (username.length > 128 || password.length > 1024) {
+    return c.json({ error: 'Invalid credentials' }, 400);
+  }
+
+  // Constant-time comparison for user/pass too.
+  const uOk = timingSafeEqual(username, env.username);
+  const pOk = timingSafeEqual(password, env.password);
+  if (!uOk || !pOk) {
+    console.warn(`auth.login failed ip=${ip}`);
+    return c.json({ error: 'Invalid credentials' }, 401);
+  }
+
+  const { token, expiresAt } = await issueToken(env.username, env.secret);
+  return c.json({ token, username: env.username, expiresAt });
+});
+
+// Public share endpoints (NO auth required).
+// Anyone with the link can view the shared page and all its descendants.
+// The client decides what to render (split layout in our case). Since
+// these routes don't match /pages, /blocks, etc., the auth middleware
+// below doesn't intercept them — they're public by design.
+
+// Generate a URL-safe 128-bit token (16 bytes base64url = 22 chars).
+// Enough entropy to be unguessable; URL-safe so no escaping needed in the bar.
+function generateShareToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  // base64url encoding (no '+', '/', '=').
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Look up the share root by token. Returns null if the token doesn't exist
+// or the share was revoked.
+async function findShareRoot(c: Context<{ Bindings: Bindings }>, token: string): Promise<any | null> {
+  const row: any = await c.env.DB
+    .prepare('SELECT page_id FROM page_shares WHERE token = ? AND revoked = 0')
+    .bind(token)
+    .first();
+  if (!row) return null;
+  // A page in Trash is not reachable through its public link until restored.
+  return await c.env.DB.prepare('SELECT * FROM pages WHERE id = ? AND deleted_at IS NULL').bind(row.page_id).first();
+}
+
+// GET /api/share/:token — public tree of the shared page.
+// Returns the root + flat list of descendants; the frontend builds the tree
+// with the same logic as `buildPageTree` (consistency between authed and
+// public views).
+app.get('/share/:token', async (c) => {
+  try {
+    const token = c.req.param('token');
+    const root = await findShareRoot(c, token);
+    if (!root) return c.json({ error: 'Link not found or disabled' }, 404);
+
+    const ids = await collectDescendantPageIds(c, root.id, true);
+    // Chunked lookup, so the overall order has to be applied here.
+    const pages = (await selectIn(c.env.DB, 'SELECT * FROM pages WHERE id IN', ids)).sort(
+      (a, b) => a.position - b.position || String(a.created_at).localeCompare(String(b.created_at))
+    );
+    return c.json({ root: normalizePage(root), pages: pages.map(normalizePage) });
+  } catch (err: any) {
+    console.error('Error in GET /share/:token:', err);
+    return c.json({ error: 'Error fetching shared page' }, 500);
+  }
+});
+
+// GET /api/share/:token/page/:pageId — content (page + blocks) of a page
+// inside the share. We validate that pageId is a descendant of root so a
+// visitor can't request any workspace page with a valid token (defense
+// against enumeration).
+app.get('/share/:token/page/:pageId', async (c) => {
+  try {
+    const token = c.req.param('token');
+    const pageId = c.req.param('pageId');
+    const root = await findShareRoot(c, token);
+    if (!root) return c.json({ error: 'Link not found or disabled' }, 404);
+
+    const allowedIds = await collectDescendantPageIds(c, root.id, true);
+    if (!allowedIds.includes(pageId)) {
+      return c.json({ error: 'Page outside the shared link' }, 403);
+    }
+
+    const page: any = await c.env.DB.prepare('SELECT * FROM pages WHERE id = ? AND deleted_at IS NULL').bind(pageId).first();
+    if (!page) return c.json({ error: 'Page not found' }, 404);
+    const { results: blocks } = await c.env.DB
+      .prepare('SELECT * FROM blocks WHERE page_id = ? ORDER BY position ASC')
+      .bind(pageId)
+      .all();
+    return c.json({ page: normalizePage(page), blocks: blocks.map(normalizeBlock) });
+  } catch (err: any) {
+    console.error('Error in GET /share/:token/page/:pageId:', err);
+    return c.json({ error: 'Error fetching content' }, 500);
+  }
+});
+
+const authMiddleware = async (c: Context<{ Bindings: Bindings }>, next: () => Promise<void>) => {
+  const env = requireEnv(c);
+  if (!env) return c.json({ error: 'Service unavailable' }, 503);
+
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) return c.json({ error: 'Unauthorized' }, 401);
+
+  const v = await verifyToken(token, env.username, env.secret);
+  if (!v.ok) {
+    return c.json({ error: v.expired ? 'Session expired' : 'Unauthorized' }, 401);
+  }
+  if (v.isApi && v.tokenId) {
+    const row = await c.env.DB.prepare('SELECT id FROM api_tokens WHERE id = ?').bind(v.tokenId).first();
+    if (!row) {
+      return c.json({ error: 'Token has been revoked' }, 401);
+    }
+  }
+  // API tokens are handed to external tools: they must not be able to mint new
+  // tokens (which would outlive their own revocation) or revoke other ones.
+  if (v.isApi && new URL(c.req.url).pathname.startsWith('/api/auth/token')) {
+    return c.json({ error: 'API tokens cannot manage tokens' }, 403);
+  }
+  await next();
+};
+
+app.use('/pages/*', authMiddleware);
+app.use('/blocks/*', authMiddleware);
+app.use('/files/upload', authMiddleware);
+app.use('/workspace/*', authMiddleware);
+app.use('/search', authMiddleware);
+app.use('/link-preview', authMiddleware);
+app.use('/auth/token', authMiddleware);
+app.use('/auth/tokens', authMiddleware);
+app.use('/auth/tokens/*', authMiddleware);
+
+app.post('/auth/token', async (c) => {
+  const env = requireEnv(c);
+  if (!env) return c.json({ error: 'Service unavailable' }, 503);
+  let body: any = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    // optional body
+  }
+  const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 100) : 'MCP Token';
+  const expiresInDays = clampTokenDays(body?.expiresInDays);
+  const ttlMs = expiresInDays * 24 * 60 * 60 * 1000;
+  const id = crypto.randomUUID();
+  const { token, expiresAt } = await issueToken(env.username, env.secret, ttlMs, id);
+  await c.env.DB.prepare('INSERT INTO api_tokens (id, name, token, expires_at) VALUES (?, ?, ?, ?)').bind(id, name, tokenPreview(token), expiresAt).run();
+  return c.json({ id, name, token, expiresAt, createdAt: new Date().toISOString() });
+});
+
+app.get('/auth/tokens', async (c) => {
+  const { results } = await c.env.DB.prepare('SELECT id, name, token, created_at, expires_at FROM api_tokens ORDER BY created_at DESC').all();
+  const tokens = (results || []).map((r: any) => ({
+    id: r.id,
+    name: r.name,
+    tokenPreview: tokenPreview(r.token),
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  }));
+  return c.json({ tokens });
+});
+
+app.delete('/auth/tokens/:id', async (c) => {
+  const id = c.req.param('id');
+  await c.env.DB.prepare('DELETE FROM api_tokens WHERE id = ?').bind(id).run();
+  return c.json({ success: true, id });
+});
+
+// Share management (auth-gated) — endpoints for the page owner to create,
+// query, and deactivate the page's public link. Each page has at most ONE
+// active share at a time (page_id is the PK).
+
+// POST /api/pages/:id/share — activates the share. If a revoked one already
+// existed, reuse the slot (same PK) and generate a new token.
+app.post('/pages/:id/share', async (c) => {
+  try {
+    const pageId = c.req.param('id');
+    const page: any = await c.env.DB.prepare('SELECT id FROM pages WHERE id = ? AND deleted_at IS NULL').bind(pageId).first();
+    if (!page) return c.json({ error: 'Page not found' }, 404);
+
+    const existing: any = await c.env.DB
+      .prepare('SELECT token, revoked FROM page_shares WHERE page_id = ?')
+      .bind(pageId)
+      .first();
+
+    const token = generateShareToken();
+    if (existing) {
+      await c.env.DB.prepare(
+        "UPDATE page_shares SET token = ?, revoked = 0, created_at = datetime('now') WHERE page_id = ?"
+      ).bind(token, pageId).run();
+    } else {
+      await c.env.DB.prepare(
+        'INSERT INTO page_shares (page_id, token, revoked) VALUES (?, ?, 0)'
+      ).bind(pageId, token).run();
+    }
+    return c.json({ token, revoked: false, created_at: new Date().toISOString() });
+  } catch (err: any) {
+    console.error('Error in POST /pages/:id/share:', err);
+    return c.json({ error: err?.message || 'Error activating link' }, 500);
+  }
+});
+
+// GET /api/pages/:id/share — returns share info if active, or 404.
+app.get('/pages/:id/share', async (c) => {
+  try {
+    const pageId = c.req.param('id');
+    const row: any = await c.env.DB
+      .prepare('SELECT token, revoked, created_at FROM page_shares WHERE page_id = ? AND revoked = 0')
+      .bind(pageId)
+      .first();
+    if (!row) return c.json({ error: 'No active share' }, 404);
+    return c.json({ ...row, revoked: Boolean(row.revoked) });
+  } catch (err: any) {
+    console.error('Error in GET /pages/:id/share:', err);
+    return c.json({ error: err?.message || 'Error querying share' }, 500);
+  }
+});
+
+// DELETE /api/pages/:id/share — revokes the share. Keeps the row (we
+// don't delete it) so a future POST reuses the slot instead of creating another.
+app.delete('/pages/:id/share', async (c) => {
+  try {
+    const pageId = c.req.param('id');
+    const result = await c.env.DB.prepare('UPDATE page_shares SET revoked = 1 WHERE page_id = ?').bind(pageId).run();
+    return c.json({ success: true, changed: (result as any).meta?.changes ?? 0 });
+  } catch (err: any) {
+    console.error('Error in DELETE /pages/:id/share:', err);
+    return c.json({ error: err?.message || 'Error revoking share' }, 500);
+  }
+});
+
+// 1. GET /api/pages
+app.get('/pages', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    'SELECT * FROM pages WHERE deleted_at IS NULL ORDER BY position ASC, created_at DESC'
+  ).all();
+  return c.json({ pages: results.map(normalizePage) });
+});
+
+// Trash ------------------------------------------------------------------
+// DELETE /api/pages/:id only stamps `deleted_at` (on the page and all its
+// descendants). Nothing is lost until it is deleted permanently, by hand or
+// after TRASH_RETENTION_DAYS. These routes are registered before the
+// `/pages/:id` ones so "trash" is never read as a page id. Mirrors
+// server/index.ts.
+
+// Same format as SQLite's datetime('now'), so every timestamp column compares
+// and sorts alike.
+function sqlTimestamp(ms: number = Date.now()): string {
+  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+const TRASH_RETENTION_DAYS = 30;
+
+// Trashed pages whose parent is NOT trashed: what the Trash UI lists. A page
+// trashed together with its parent comes back with it, so it has no row of its
+// own.
+const TRASH_ROOTS_SQL = `SELECT id, title, icon, parent_id, deleted_at FROM pages p
+  WHERE p.deleted_at IS NOT NULL
+    AND (p.parent_id IS NULL
+         OR NOT EXISTS (SELECT 1 FROM pages pp WHERE pp.id = p.parent_id AND pp.deleted_at IS NOT NULL))`;
+
+// D1 caps a batch, so long statement lists go out in slices of 50.
+async function runBatches(db: D1Database, stmts: D1PreparedStatement[]): Promise<void> {
+  for (let i = 0; i < stmts.length; i += 50) {
+    await db.batch(stmts.slice(i, i + 50));
+  }
+}
+
+// Permanently remove pages (blocks, files, shares) from D1 and R2. Ids must
+// already include every descendant.
+//
+// Files are gathered before anything is deleted, from two sources: the files
+// rows attached to these pages, and the image/file blocks that reference them
+// by ID. Missing the second source orphans R2 objects permanently — R2 has no
+// cascade of its own, and the files.page_id FK is SET NULL, not CASCADE.
+async function purgePages(
+  db: D1Database,
+  bucket: R2Bucket | undefined,
+  pageIds: string[]
+): Promise<{ deletedFiles: number }> {
+  if (pageIds.length === 0) return { deletedFiles: 0 };
+
+  const byPage = await selectIn(db, 'SELECT id FROM files WHERE page_id IN', pageIds);
+  const byBlock = await selectIn(
+    db,
+    "SELECT content FROM blocks WHERE type IN ('image', 'file') AND page_id IN",
+    pageIds
+  );
+  const candidates = new Set<string>();
+  for (const row of byPage) candidates.add(row.id);
+  for (const row of byBlock) {
+    if (STORED_FILE_ID.test(row.content || '')) candidates.add(row.content);
+  }
+
+  // D1 doesn't support multi-statement transactions outside of batch, so we
+  // use batch: dangling subpage links, blocks per page, then the pages.
+  //
+  // Subpage blocks that live in OTHER pages but point at a deleted page (their
+  // `content` is the page id) go too, otherwise the parent document keeps a
+  // link to a page that no longer exists.
+  const stmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < pageIds.length; i += 50) {
+    const slice = pageIds.slice(i, i + 50);
+    stmts.push(
+      db.prepare(`DELETE FROM blocks WHERE type = 'subpage' AND content IN (${slice.map(() => '?').join(',')})`).bind(...slice)
+    );
+  }
+  for (const pid of pageIds) stmts.push(db.prepare('DELETE FROM blocks WHERE page_id = ?').bind(pid));
+  for (const pid of pageIds) stmts.push(db.prepare('DELETE FROM pages WHERE id = ?').bind(pid));
+  await runBatches(db, stmts);
+
+  // A duplicated page shares its upload ids with the original, so a file is
+  // only dropped once no surviving block references it (checked after the
+  // blocks above are gone) — same rule as DELETE /blocks/:id.
+  const survivors = new Set<string>();
+  for (const row of await selectIn(
+    db,
+    "SELECT DISTINCT content FROM blocks WHERE type IN ('image', 'file') AND content IN",
+    [...candidates]
+  )) {
+    survivors.add(row.content);
+  }
+  const orphaned = [...candidates].filter(fid => !survivors.has(fid));
+
+  // Drop the R2 objects before the metadata. DeleteObject is free on R2.
+  if (bucket && orphaned.length > 0) {
+    await Promise.all(orphaned.map(fid => bucket.delete(fid)));
+  }
+  const fileStmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < orphaned.length; i += 50) {
+    const slice = orphaned.slice(i, i + 50);
+    fileStmts.push(db.prepare(`DELETE FROM files WHERE id IN (${slice.map(() => '?').join(',')})`).bind(...slice));
+  }
+  await runBatches(db, fileStmts);
+  return { deletedFiles: orphaned.length };
+}
+
+// GET /api/pages/trash — also purges roots trashed longer than the retention
+// window, so no cron is needed.
+app.get('/pages/trash', async (c) => {
+  const cutoff = sqlTimestamp(Date.now() - TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const { results: expired } = await c.env.DB
+    .prepare(`${TRASH_ROOTS_SQL} AND p.deleted_at < ?`)
+    .bind(cutoff)
+    .all<{ id: string }>();
+  for (const root of expired) {
+    await purgePages(c.env.DB, c.env.BUCKET, await collectDescendantPageIds(c, root.id));
+  }
+
+  const { results } = await c.env.DB.prepare(`${TRASH_ROOTS_SQL} ORDER BY p.deleted_at DESC`).all();
+  return c.json({ pages: results });
+});
+
+// DELETE /api/pages/trash — empty the trash (permanent).
+app.delete('/pages/trash', async (c) => {
+  const { results } = await c.env.DB
+    .prepare('SELECT id FROM pages WHERE deleted_at IS NOT NULL')
+    .all<{ id: string }>();
+  const ids = results.map(r => r.id);
+  const { deletedFiles } = await purgePages(c.env.DB, c.env.BUCKET, ids);
+  return c.json({ success: true, deletedPages: ids.length, deletedFiles });
+});
+
+// POST /api/pages/:id/restore — bring a page back with the descendants that
+// were trashed together with it (same deleted_at). If its parent is still in
+// Trash (or gone) the page returns at the workspace root instead.
+app.post('/pages/:id/restore', async (c) => {
+  const id = c.req.param('id');
+  const page: any = await c.env.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first();
+  if (!page) return c.json({ error: 'Not found' }, 404);
+  if (!page.deleted_at) return c.json({ page: normalizePage(page), restoredPages: 0 });
+
+  const ids = await collectDescendantPageIds(c, id);
+  const parent: any = page.parent_id
+    ? await c.env.DB.prepare('SELECT deleted_at FROM pages WHERE id = ?').bind(page.parent_id).first()
+    : null;
+  const orphaned = Boolean(page.parent_id) && (!parent || parent.deleted_at !== null);
+
+  const stmts = ids.map(pid =>
+    c.env.DB.prepare('UPDATE pages SET deleted_at = NULL WHERE id = ? AND deleted_at = ?').bind(pid, page.deleted_at)
+  );
+  if (orphaned) stmts.push(c.env.DB.prepare('UPDATE pages SET parent_id = NULL WHERE id = ?').bind(id));
+  await runBatches(c.env.DB, stmts);
+
+  const fresh = await c.env.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first();
+  return c.json({ page: normalizePage(fresh), restoredPages: ids.length });
+});
+
+// POST /api/pages/:id/duplicate — copy a page and its own blocks, placed right
+// after the original among its siblings. Subpage blocks are dropped (child
+// pages are not deep-copied, and a second link to the same child would be
+// misleading). Image/file blocks keep pointing at the same upload id: the
+// block and page delete paths only remove a file once nothing references it.
+app.post('/pages/:id/duplicate', async (c) => {
+  const db = c.env.DB;
+  const src: any = await db
+    .prepare('SELECT * FROM pages WHERE id = ? AND deleted_at IS NULL')
+    .bind(c.req.param('id'))
+    .first();
+  if (!src) return c.json({ error: 'Not found' }, 404);
+
+  const next: any = await db
+    .prepare('SELECT MIN(position) AS pos FROM pages WHERE parent_id IS ?1 AND deleted_at IS NULL AND position > ?2')
+    .bind(src.parent_id ?? null, src.position)
+    .first();
+  const position = next && next.pos !== null ? (src.position + next.pos) / 2 : src.position + 1000;
+
+  const newId = crypto.randomUUID();
+  const title = `${src.title || 'Untitled'} (copy)`.slice(0, 500);
+  const { results: blocks } = await db
+    .prepare("SELECT * FROM blocks WHERE page_id = ? AND type != 'subpage' ORDER BY position ASC")
+    .bind(src.id)
+    .all<any>();
+  // Block ids are remapped so the copy owns its own tree; a parent that was
+  // dropped (or missing) leaves the child at the top level.
+  const idMap = new Map<string, string>();
+  for (const b of blocks) idMap.set(b.id, crypto.randomUUID());
+
+  // Page first, so the blocks' page_id FK is satisfied in every later slice.
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(
+      `INSERT INTO pages (id, title, icon, parent_id, position, cover, full_width, is_project)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
+    ).bind(newId, title, src.icon, src.parent_id ?? null, position, src.cover ?? null, src.full_width, src.is_project),
+  ];
+  for (const b of blocks) {
+    stmts.push(
+      db.prepare(
+        `INSERT INTO blocks (id, page_id, type, content, checked, language, position, parent_id, collapsed, props)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`
+      ).bind(
+        idMap.get(b.id), newId, b.type, b.content, b.checked, b.language, b.position,
+        b.parent_id ? idMap.get(b.parent_id) ?? null : null, b.collapsed, b.props
+      )
+    );
+  }
+  try {
+    await runBatches(db, stmts);
+  } catch (err: any) {
+    // Slices are separate batches: don't leave a half-copied page behind.
+    console.error('Error in POST /pages/:id/duplicate:', err);
+    await db.batch([
+      db.prepare('DELETE FROM blocks WHERE page_id = ?').bind(newId),
+      db.prepare('DELETE FROM pages WHERE id = ?').bind(newId),
+    ]).catch(() => undefined);
+    return c.json({ error: err?.message || 'Error duplicating page' }, 500);
+  }
+
+  const page = await db.prepare('SELECT * FROM pages WHERE id = ?').bind(newId).first();
+  return c.json({ page: normalizePage(page), copiedBlocks: blocks.length });
+});
+
+// Can `parentId` hold a page? It must exist and not be in Trash.
+async function isLivePage(db: D1Database, parentId: string): Promise<boolean> {
+  return Boolean(await db.prepare('SELECT id FROM pages WHERE id = ? AND deleted_at IS NULL').bind(parentId).first());
+}
+
+// 2. POST /api/pages
+app.post('/pages', async (c) => {
+  const body = await c.req.json();
+  const id = crypto.randomUUID();
+  const title = typeof body.title === 'string' ? body.title.slice(0, 500) : 'Untitled';
+  const icon = typeof body.icon === 'string' ? body.icon.slice(0, 32) : '📄';
+  const parent_id = typeof body.parent_id === 'string' ? body.parent_id : null;
+  const position = Number.isFinite(body.position) ? Number(body.position) : 0;
+  if (parent_id !== null && !(await isLivePage(c.env.DB, parent_id))) {
+    return c.json({ error: 'Parent page not found' }, 400);
+  }
+
+  await c.env.DB.prepare(
+    'INSERT INTO pages (id, title, icon, parent_id, position) VALUES (?1, ?2, ?3, ?4, ?5)'
+  ).bind(id, title, icon, parent_id, position).run();
+
+  const blockId = crypto.randomUUID();
+  await c.env.DB.prepare(
+    'INSERT INTO blocks (id, page_id, type, content, position) VALUES (?1, ?2, ?3, ?4, ?5)'
+  ).bind(blockId, id, 'paragraph', '', 0).run();
+
+  const page = await c.env.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first();
+  return c.json({ page: normalizePage(page) });
+});
+
+// 2.5 POST /api/pages/import
+app.post('/pages/import', async (c) => {
+  const body = await c.req.json();
+  const { markdown, title, parent_id } = body as { markdown?: unknown; title?: unknown; parent_id?: unknown };
+  const id = crypto.randomUUID();
+  const icon = '📄';
+
+  const safeTitle = typeof title === 'string' ? title.slice(0, 500) : 'Imported';
+  const safeParent = typeof parent_id === 'string' ? parent_id : null;
+  if (safeParent !== null && !(await isLivePage(c.env.DB, safeParent))) {
+    return c.json({ error: 'Parent page not found' }, 400);
+  }
+
+  const { blocks, detectedTitle } = parseMarkdownToBlocks(
+    typeof markdown === 'string' ? markdown : '',
+    safeTitle
+  );
+
+  const pageTitle = detectedTitle || safeTitle || 'Imported';
+
+  await c.env.DB.prepare(
+    'INSERT INTO pages (id, title, icon, parent_id, position) VALUES (?1, ?2, ?3, ?4, 0)'
+  ).bind(id, pageTitle, icon, safeParent).run();
+
+  const statements = blocks.map((block, index) => {
+    return c.env.DB.prepare(
+      'INSERT INTO blocks (id, page_id, type, content, checked, position, language) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)'
+    ).bind(crypto.randomUUID(), id, block.type, block.content, block.checked ? 1 : 0, index * 1000, block.language || '');
+  });
+  if (statements.length > 0) {
+    // Cloudflare D1 limita las operaciones batch a 100 statements por llamada.
+    // Para archivos medianos/grandes (como README o storyboard de >100 bloques),
+    // enviamos en lotes de 50 para garantizar que nunca falle la inserción.
+    for (let i = 0; i < statements.length; i += 50) {
+      await c.env.DB.batch(statements.slice(i, i + 50));
+    }
+  }
+
+  const page: any = normalizePage(await c.env.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first());
+  const insertedBlocks = await c.env.DB.prepare('SELECT * FROM blocks WHERE page_id = ? ORDER BY position ASC').bind(id).all();
+  page.blocks = insertedBlocks.results.map(normalizeBlock);
+  return c.json({ page });
+});
+
+// 3. GET /api/pages/:id
+// A trashed page is a 404 unless `?include_trashed=1` is passed — the editor
+// uses that to show the "in Trash" banner for a page opened by URL.
+app.get('/pages/:id', async (c) => {
+  const id = c.req.param('id');
+  const page: any = await c.env.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first();
+
+  if (!page || (page.deleted_at && c.req.query('include_trashed') !== '1')) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+
+  const { results: blocks } = await c.env.DB.prepare(
+    'SELECT * FROM blocks WHERE page_id = ? ORDER BY position ASC'
+  ).bind(id).all();
+
+  return c.json({ page: { ...normalizePage(page), blocks: blocks.map(normalizeBlock) } });
+});
+
+// 3.5 GET /api/pages/:id/export
+app.get('/pages/:id/export', async (c) => {
+  const id = c.req.param('id');
+  const page: any = await c.env.DB.prepare('SELECT * FROM pages WHERE id = ? AND deleted_at IS NULL').bind(id).first();
+  if (!page) return c.json({ error: 'Not found' }, 404);
+
+  const { results: blocks } = await c.env.DB.prepare(
+    'SELECT * FROM blocks WHERE page_id = ? ORDER BY position ASC'
+  ).bind(id).all();
+
+  const markdown = blocksToMarkdown(blocks as any[]);
+
+  return c.json({ markdown: markdown.trim(), title: page.title });
+});
+
+// 4. PUT /api/pages/:id
+app.put('/pages/:id', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json();
+  // Pages in Trash are read-only until restored.
+  const existing: any = await c.env.DB.prepare('SELECT deleted_at FROM pages WHERE id = ?').bind(id).first();
+  if (!existing || existing.deleted_at) return c.json({ error: 'Not found' }, 404);
+  if (typeof body.parent_id === 'string') {
+    if (!(await isLivePage(c.env.DB, body.parent_id))) return c.json({ error: 'Parent page not found' }, 400);
+    // Moving a page inside itself or one of its subpages would detach the
+    // whole branch from the tree.
+    if ((await collectDescendantPageIds(c, id)).includes(body.parent_id)) {
+      return c.json({ error: 'A page cannot be moved inside itself' }, 400);
+    }
+  }
+
+  const updates: string[] = [];
+  const params: any[] = [];
+  let index = 1;
+
+  if (typeof body.title === 'string') { updates.push(`title = ?${index++}`); params.push(body.title.slice(0, 500)); }
+  if (typeof body.icon === 'string') { updates.push(`icon = ?${index++}`); params.push(body.icon.slice(0, 32)); }
+  if (body.parent_id === null || typeof body.parent_id === 'string') { updates.push(`parent_id = ?${index++}`); params.push(body.parent_id); }
+  if (Number.isFinite(body.position)) { updates.push(`position = ?${index++}`); params.push(Number(body.position)); }
+  if (typeof body.full_width === 'boolean') { updates.push(`full_width = ?${index++}`); params.push(body.full_width ? 1 : 0); }
+  if (typeof body.is_project === 'boolean') { updates.push(`is_project = ?${index++}`); params.push(body.is_project ? 1 : 0); }
+  // cover: a gradient/URL string, or null/'' to clear it.
+  if (body.cover === null || typeof body.cover === 'string') {
+    updates.push(`cover = ?${index++}`);
+    params.push(body.cover ? body.cover.slice(0, 2048) : null);
+  }
+  // Starring a page is not an edit: leave updated_at (and search order) alone.
+  const touchesContent = updates.length > 0;
+  if (typeof body.is_favorite === 'boolean') { updates.push(`is_favorite = ?${index++}`); params.push(body.is_favorite ? 1 : 0); }
+
+  if (updates.length > 0) {
+    if (touchesContent) updates.push(`updated_at = datetime('now')`);
+    params.push(id);
+    const query = `UPDATE pages SET ${updates.join(', ')} WHERE id = ?${index}`;
+    await c.env.DB.prepare(query).bind(...params).run();
+  }
+
+  const page = await c.env.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first();
+  return c.json({ page: normalizePage(page) });
+});
+
+// 5. DELETE /api/pages/:id — moves the page and all its descendants to Trash
+// (soft delete). Descendants that were already in Trash keep their earlier
+// timestamp, so restoring this page does not resurrect them.
+app.delete('/pages/:id', async (c) => {
+  const id = c.req.param('id');
+  const pageIds = await collectDescendantPageIds(c, id);
+  const now = sqlTimestamp();
+  const stmts = pageIds.map(pid =>
+    c.env.DB.prepare('UPDATE pages SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL').bind(now, pid)
+  );
+  let trashed = 0;
+  for (let i = 0; i < stmts.length; i += 50) {
+    const results = await c.env.DB.batch(stmts.slice(i, i + 50));
+    for (const r of results) trashed += (r as any).meta?.changes ?? 0;
+  }
+  return c.json({ success: true, deletedPages: trashed });
+});
+
+// 5a. DELETE /api/pages/:id/permanent — the real, irreversible delete
+// (cascade: subpages, blocks and their files).
+app.delete('/pages/:id/permanent', async (c) => {
+  const pageIds = await collectDescendantPageIds(c, c.req.param('id'));
+  const { deletedFiles } = await purgePages(c.env.DB, c.env.BUCKET, pageIds);
+  return c.json({ success: true, deletedPages: pageIds.length, deletedFiles });
+});
+
+// 5b. GET /api/pages/:id/cascade-count
+app.get('/pages/:id/cascade-count', async (c) => {
+  const id = c.req.param('id');
+  const pageIds = await collectDescendantPageIds(c, id);
+  if (pageIds.length === 0) return c.json({ pages: 0, blocks: 0 });
+  const counts = await selectIn(c.env.DB, 'SELECT COUNT(*) AS n FROM blocks WHERE page_id IN', pageIds);
+  return c.json({ pages: pageIds.length, blocks: counts.reduce((sum, row) => sum + row.n, 0) });
+});
+
+// BFS over parent_id to collect all descendants (including the root).
+// `liveOnly` skips subtrees in Trash, so a public share link never exposes them.
+async function collectDescendantPageIds(
+  c: Context<{ Bindings: Bindings }>,
+  rootId: string,
+  liveOnly = false
+): Promise<string[]> {
+  const result: string[] = [];
+  const queue: string[] = [rootId];
+  // Guards against a parent_id cycle, which would otherwise never end.
+  const seen = new Set<string>(queue);
+  const childrenSql = liveOnly
+    ? 'SELECT id FROM pages WHERE parent_id = ? AND deleted_at IS NULL'
+    : 'SELECT id FROM pages WHERE parent_id = ?';
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    result.push(current);
+    const { results } = await c.env.DB
+      .prepare(childrenSql)
+      .bind(current)
+      .all<{ id: string }>();
+    for (const r of results) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      queue.push(r.id);
+    }
+  }
+  return result;
+}
+
+// Run a `... IN (...)` lookup in chunks. D1 caps a query at 100 bound
+// parameters, so a wide page tree would otherwise blow up on the placeholder
+// list. `sqlPrefix` must end with the IN keyword.
+async function selectIn(db: D1Database, sqlPrefix: string, ids: string[]): Promise<any[]> {
+  const out: any[] = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const slice = ids.slice(i, i + 50);
+    const { results } = await db
+      .prepare(`${sqlPrefix} (${slice.map(() => '?').join(',')})`)
+      .bind(...slice)
+      .all();
+    out.push(...((results || []) as any[]));
+  }
+  return out;
+}
+
+// 6. POST /api/pages/:pageId/blocks
+app.post('/pages/:pageId/blocks', async (c) => {
+  const pageId = c.req.param('pageId');
+  const body = await c.req.json();
+  const owner = await c.env.DB.prepare('SELECT id FROM pages WHERE id = ? AND deleted_at IS NULL').bind(pageId).first();
+  if (!owner) return c.json({ error: 'Page not found' }, 404);
+  const id = crypto.randomUUID();
+
+  const type = typeof body.type === 'string' ? body.type.slice(0, 32) : 'paragraph';
+  const content = typeof body.content === 'string' ? body.content : '';
+  const position = Number.isFinite(body.position) ? Number(body.position) : 0;
+  const language = typeof body.language === 'string' ? body.language.slice(0, 100) : '';
+  // Optional props object (width/align/caption, ...); invalid or oversized
+  // values fall back to the empty default.
+  const props = serializeBlockProps(body.props) ?? '{}';
+  // Optional parent_id: if a non-empty string is sent we accept it; anything
+  // else (including explicit null) means "no parent". We validate that it
+  // belongs to the same page so we don't create cross-page references.
+  let parent_id: string | null = null;
+  if (typeof body.parent_id === 'string' && body.parent_id.length > 0) {
+    const parentCheck: any = await c.env.DB.prepare(
+      'SELECT id, page_id FROM blocks WHERE id = ?'
+    ).bind(body.parent_id).first();
+    if (parentCheck && parentCheck.page_id === pageId) {
+      parent_id = parentCheck.id;
+    }
+  }
+
+  await c.env.DB.prepare(
+    'INSERT INTO blocks (id, page_id, type, content, position, parent_id, language, props) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)'
+  ).bind(id, pageId, type, content, position, parent_id, language, props).run();
+
+  const block: any = await c.env.DB.prepare('SELECT * FROM blocks WHERE id = ?').bind(id).first();
+  return c.json({ block: normalizeBlock(block) });
+});
+
+// 9. PUT /api/blocks/reorder
+// Registered before `/blocks/:id`: the first matching route wins, so after it
+// "reorder" would be read as a block id and the new order silently dropped.
+app.put('/blocks/reorder', async (c) => {
+  const body = await c.req.json();
+  const blocks = Array.isArray(body.blocks) ? body.blocks as { id: unknown; position: unknown }[] : [];
+  const safe = blocks
+    .filter(b => b && typeof b === 'object' && typeof b.id === 'string' && Number.isFinite(b.position))
+    .map(b => ({ id: b.id as string, position: Number(b.position) }));
+  
+  try {
+    const statements = safe.map(block => 
+      c.env.DB.prepare('UPDATE blocks SET position = ?1, updated_at = datetime(\'now\') WHERE id = ?2')
+        .bind(block.position, block.id)
+    );
+    
+    if (statements.length > 0) {
+      await runBatches(c.env.DB, statements);
+    }
+    return c.json({ success: true });
+  } catch (e) {
+    return c.json({ success: false, error: String(e) }, 500);
+  }
+});
+
+// 7. PUT /api/blocks/:id
+app.put('/blocks/:id', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json();
+  
+  const updates: string[] = [];
+  const params: any[] = [];
+  let index = 1;
+
+  if (typeof body.content === 'string') { updates.push(`content = ?${index++}`); params.push(body.content); }
+  if (typeof body.type === 'string') { updates.push(`type = ?${index++}`); params.push(body.type.slice(0, 32)); }
+  if (typeof body.checked === 'boolean') { updates.push(`checked = ?${index++}`); params.push(body.checked ? 1 : 0); }
+  if (typeof body.language === 'string') { updates.push(`language = ?${index++}`); params.push(body.language.slice(0, 100)); }
+  if (Number.isFinite(body.position)) { updates.push(`position = ?${index++}`); params.push(Number(body.position)); }
+  // parent_id: accept a non-empty string or explicit null. Any other value
+  // (undefined, number, object) we ignore to avoid corrupting the tree.
+  // If it's a string, validate the parent exists and lives in the same page.
+  if (body.parent_id === null) {
+    updates.push(`parent_id = ?${index++}`); params.push(null);
+  } else if (typeof body.parent_id === 'string' && body.parent_id.length > 0) {
+    const parentCheck: any = await c.env.DB.prepare(
+      'SELECT id, page_id FROM blocks WHERE id = ?'
+    ).bind(body.parent_id).first();
+    const own: any = await c.env.DB.prepare(
+      'SELECT page_id FROM blocks WHERE id = ?'
+    ).bind(id).first();
+    if (parentCheck && own && parentCheck.page_id === own.page_id) {
+      // Also avoid creating cycles: if the destination is a descendant of
+      // this block, we silently reject it.
+      const isCycle = await isDescendantBlock(c.env.DB, body.parent_id, id);
+      if (!isCycle) {
+        updates.push(`parent_id = ?${index++}`); params.push(body.parent_id);
+      }
+    }
+  }
+  // collapsed: 0/1 boolean
+  if (typeof body.collapsed === 'boolean') {
+    updates.push(`collapsed = ?${index++}`); params.push(body.collapsed ? 1 : 0);
+  }
+  // props replaces the whole object (the editor always sends the full bag);
+  // a non-object or oversized value is ignored.
+  const propsJson = serializeBlockProps(body.props);
+  if (propsJson !== null) { updates.push(`props = ?${index++}`); params.push(propsJson); }
+
+  updates.push(`updated_at = datetime('now')`);
+  params.push(id);
+
+  if (updates.length > 1) {
+    const query = `UPDATE blocks SET ${updates.join(', ')} WHERE id = ?${index}`;
+    await c.env.DB.prepare(query).bind(...params).run();
+  }
+
+  const block: any = await c.env.DB.prepare('SELECT * FROM blocks WHERE id = ?').bind(id).first();
+  return c.json({ block: normalizeBlock(block) });
+});
+
+// 8. DELETE /api/blocks/:id
+// An image/file block owns its upload, so removing the block has to remove the
+// bytes too. But the same file id can be referenced by several blocks (a
+// copied or duplicated image), so the upload is only dropped once no block
+// points at it any more — deleting one copy must not break the others.
+// With ?keep_file=1 the upload stays (the editor's undo can bring the block
+// back); it is then cleaned up with its page, like any file tied to a page.
+app.delete('/blocks/:id', async (c) => {
+  const id = c.req.param('id');
+  const block: any = await c.env.DB.prepare('SELECT type, content FROM blocks WHERE id = ?').bind(id).first();
+  await c.env.DB.prepare('DELETE FROM blocks WHERE id = ?').bind(id).run();
+
+  if (c.req.query('keep_file') === '1') return c.json({ success: true });
+  if (!block || (block.type !== 'image' && block.type !== 'file')) {
+    return c.json({ success: true });
+  }
+  if (!STORED_FILE_ID.test(block.content || '')) {
+    return c.json({ success: true });
+  }
+
+  const stillReferenced: any = await c.env.DB
+    .prepare("SELECT 1 AS x FROM blocks WHERE type IN ('image', 'file') AND content = ? LIMIT 1")
+    .bind(block.content)
+    .first();
+  if (stillReferenced) return c.json({ success: true });
+
+  await c.env.DB.prepare('DELETE FROM files WHERE id = ?').bind(block.content).run();
+  if (c.env.BUCKET) await c.env.BUCKET.delete(block.content);
+  return c.json({ success: true });
+});
+
+// 9b. GET /api/search — global search by pages and block content
+app.get('/search', async (c) => {
+  const q = (c.req.query('q') || '').trim();
+  if (!q) return c.json({ results: [] });
+
+  // instr() instead of LIKE: % and _ are matched literally, and D1 rejects LIKE
+  // patterns over 50 bytes. lower() keeps the same ASCII case-insensitivity.
+
+  const { results: matchedPages } = await c.env.DB.prepare(
+    'SELECT id, title, icon, updated_at FROM pages WHERE instr(lower(title), lower(?)) > 0 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 10'
+  ).bind(q).all();
+
+  const { results: matchedBlocks } = await c.env.DB.prepare(
+    `SELECT b.id, b.page_id, b.content, b.type, b.updated_at, p.title as page_title, p.icon as page_icon
+     FROM blocks b
+     JOIN pages p ON b.page_id = p.id
+     WHERE instr(lower(b.content), lower(?)) > 0 AND b.type NOT IN ('divider', 'subpage') AND p.deleted_at IS NULL
+     ORDER BY b.updated_at DESC LIMIT 25`
+  ).bind(q).all();
+
+  const results: any[] = [];
+
+  for (const p of (matchedPages as any[])) {
+    results.push({
+      id: p.id,
+      page_id: p.id,
+      title: p.title || 'Untitled',
+      icon: p.icon || '📄',
+      match_type: 'page',
+      snippet: p.title,
+      updated_at: p.updated_at,
+    });
+  }
+
+  for (const b of (matchedBlocks as any[])) {
+    results.push({
+      id: b.id,
+      page_id: b.page_id,
+      title: b.page_title || 'Untitled',
+      icon: b.page_icon || '📄',
+      match_type: 'block',
+      block_type: b.type,
+      snippet: b.content.slice(0, 140),
+      updated_at: b.updated_at,
+    });
+  }
+
+  return c.json({ results });
+});
+
+// 10. POST /api/files/upload — R2 is the only binary backend. There is no D1
+// fallback on purpose: silently base64-ing into D1 is what filled the database
+// before, so a missing bucket must fail loudly instead.
+app.post('/files/upload', async (c) => {
+  const formData = await c.req.parseBody();
+  const file = formData['file'];
+  const pageId = formData['page_id'] as string | undefined;
+
+  if (!file || typeof file === 'string') return c.json({ error: 'No file' }, 400);
+  if (file.size > MAX_UPLOAD_BYTES) return c.json({ error: 'File too large (max 25MB)' }, 400);
+  if (!c.env.BUCKET) {
+    return c.json({
+      error: 'Storage not configured. Bind an R2 bucket as BUCKET (wrangler.workers.toml, or the Pages project settings).'
+    }, 503);
+  }
+
+  const id = crypto.randomUUID();
+
+  // Hand R2 the File itself instead of `await file.arrayBuffer()`: a Blob has a
+  // known length, which R2 requires for streamed bodies, and the runtime reads
+  // it in chunks rather than us copying the whole payload into a second buffer.
+  await c.env.BUCKET.put(id, file, {
+    httpMetadata: { contentType: file.type || 'application/octet-stream' },
+    customMetadata: { name: file.name },
+  });
+
+  await c.env.DB.prepare(
+    'INSERT INTO files (id, name, mime_type, size, storage, page_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)'
+  ).bind(id, file.name.slice(0, 255), (file.type || 'application/octet-stream').slice(0, 128), file.size, 'r2', pageId || null).run();
+
+  const newFile: any = await c.env.DB.prepare('SELECT id, name, mime_type, size, page_id, created_at FROM files WHERE id = ?').bind(id).first();
+  newFile.url = `/api/files/${id}`;
+
+  return c.json({ file: newFile });
+});
+
+// 11. GET /api/files/:id — streams straight from R2; D1 only supplies the
+// content type when the object carries no metadata of its own. Intentionally
+// unauthenticated so public share links can render their images, which is why
+// the response is locked down: nosniff + a sandboxing CSP on every file, and
+// inline display only for the INLINE_SAFE_TYPES allowlist.
+app.get('/files/:id', async (c) => {
+  const id = c.req.param('id');
+  // Ids are always UUIDs we generated; anything else never maps to an object.
+  if (!STORED_FILE_ID.test(id)) return c.json({ error: 'Not found' }, 404);
+
+  if (!c.env.BUCKET) {
+    return c.json({ error: 'Storage not configured' }, 503);
+  }
+
+  const object = await c.env.BUCKET.get(id);
+  if (!object) return c.json({ error: 'Not found' }, 404);
+
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  headers.set('etag', object.httpEtag);
+  headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  let name = object.customMetadata?.name;
+  if (!headers.has('Content-Type') || !name) {
+    const fileRow: any = await c.env.DB.prepare('SELECT name, mime_type FROM files WHERE id = ?').bind(id).first();
+    if (!headers.has('Content-Type') && fileRow?.mime_type) headers.set('Content-Type', fileRow.mime_type);
+    if (!name) name = fileRow?.name;
+  }
+
+  const baseType = (headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set(
+    'Content-Security-Policy',
+    // Chrome refuses to open its PDF viewer inside a sandboxed document, and
+    // the viewer runs PDF script in its own isolated process anyway.
+    `default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'${baseType === 'application/pdf' ? '' : '; sandbox'}`
+  );
+  headers.set(
+    'Content-Disposition',
+    INLINE_SAFE_TYPES.has(baseType)
+      ? 'inline'
+      : `attachment; filename*=UTF-8''${encodeContentDispositionName(name || 'file')}`
+  );
+  return new Response(object.body, { headers });
+});
+
+// 9c. GET /api/link-preview?url=... — title, description, image, site name and
+// icon of a web page, for bookmark blocks. Same contract as the local server:
+// 400 invalid or refused URL, 502 the page could not be read, 504 it took too
+// long. Workers can't reach the host's private networks, but the shared rules
+// (public hosts only, default ports, every redirect re-validated) apply anyway.
+// Redirects are followed by hand so each hop goes through those rules.
+async function previewRequest(url: URL, signal: AbortSignal): Promise<PreviewHop> {
+  const res = await fetch(url.href, {
+    method: 'GET',
+    redirect: 'manual',
+    signal,
+    headers: {
+      'User-Agent': PREVIEW_USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+    },
+  });
+  const contentType = res.headers.get('content-type') ?? '';
+  const location = res.headers.get('location');
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel();
+    return { status: res.status, contentType, location, body: new Uint8Array(0) };
+  }
+  // Read up to the cap, then drop the rest of the stream.
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = res.body?.getReader();
+  while (reader && size < PREVIEW_MAX_BYTES) {
+    const { done, value } = await reader.read();
+    if (done || !value) break;
+    const part = value.length > PREVIEW_MAX_BYTES - size ? value.subarray(0, PREVIEW_MAX_BYTES - size) : value;
+    chunks.push(part);
+    size += part.length;
+  }
+  await reader?.cancel().catch(() => {});
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const part of chunks) {
+    body.set(part, offset);
+    offset += part.length;
+  }
+  return { status: res.status, contentType, location, body };
+}
+
+app.get('/link-preview', async (c) => {
+  try {
+    return c.json(await fetchLinkPreview(c.req.query('url') ?? '', previewRequest));
+  } catch (e) {
+    if (e instanceof LinkPreviewError) return c.json({ error: e.message }, e.status as 400 | 502 | 504);
+    console.error('link preview failed', e);
+    return c.json({ error: 'Could not read that page' }, 502);
+  }
+});
+
+// 12. GET /api/workspace — returns the singleton with the current name and icon.
+app.get('/workspace', async (c) => {
+  let row: any = await c.env.DB.prepare('SELECT name, icon FROM workspace WHERE id = 1').first();
+  if (!row) {
+    // Defense in depth: if the migration didn't run, create the row here.
+    await c.env.DB.prepare(
+      "INSERT OR IGNORE INTO workspace (id, name, icon) VALUES (1, 'My Workspace', '📋')"
+    ).run();
+    row = await c.env.DB.prepare('SELECT name, icon FROM workspace WHERE id = 1').first();
+  }
+  return c.json(row);
+});
+
+// 13. PUT /api/workspace — updates name and/or icon. Partial body.
+app.put('/workspace', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const updates: string[] = [];
+  const params: any[] = [];
+  if (typeof body.name === 'string') {
+    updates.push('name = ?');
+    params.push(body.name.slice(0, 100));
+  }
+  if (typeof body.icon === 'string') {
+    updates.push('icon = ?');
+    params.push(body.icon.slice(0, 32));
+  }
+  if (updates.length === 0) {
+    return c.json({ error: 'Nothing to update' }, 400);
+  }
+  updates.push(`updated_at = datetime('now')`);
+  await c.env.DB.prepare(
+    `UPDATE workspace SET ${updates.join(', ')} WHERE id = 1`
+  ).bind(...params).run();
+  const row: any = await c.env.DB.prepare('SELECT name, icon FROM workspace WHERE id = 1').first();
+  return c.json(row);
+});
+
+export default app;

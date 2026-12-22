@@ -348,3 +348,18 @@
 .trash-toast-undo:hover {
   background: rgba(243, 128, 32, 0.12);
 }
+
+/* Unsaved changes strip: centered, so it never covers the Trash toast. */
+.save-status {
+  left: 50%;
+  z-index: 1300;
+  width: max-content;
+  border-color: var(--danger);
+  transform: translateX(-50%);
+}
+
+@media (max-width: 900px) {
+  .save-status {
+    bottom: 72px;
+  }
+}

@@ -4,6 +4,7 @@ import { Sidebar } from './Sidebar';
 import { useSidebar } from '../contexts/SidebarContext';
 import { MenuIcon } from './Icons';
 import { SearchModal } from './SearchModal';
+import { SaveStatus } from './SaveStatus';
 import { useLanguage } from '../i18n/LanguageContext';
 import { ScrollContainerContext } from '../hooks/useScrollContainer';
 
@@ -44,6 +45,7 @@ export function Layout() {
         </ScrollContainerContext.Provider>
       </main>
       <SearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
+      <SaveStatus />
     </div>
   );
 }

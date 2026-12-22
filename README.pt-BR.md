@@ -17,6 +17,9 @@ Páginas com subpáginas aninhadas, listas de tarefas, blocos de código, tabela
 de compartilhamento, upload de imagens e arquivos, e uma interface em inglês, espanhol
 e português.
 
+> **Vai instalar com um agente de IA?** Peça que ele leia o [`AGENTS.md`](AGENTS.md) e o siga: ele explica
+> passo a passo a instalação local e o deploy na Cloudflare.
+
 ---
 
 ## O que está incluído
@@ -65,7 +68,7 @@ e português.
 | 3 | [Deploy](#deploy) | Três métodos: escolha um |
 | 4 | [Rodar localmente](#rodar-localmente) | Desenvolver na sua máquina |
 | 5 | [Armazenamento de arquivos (R2)](#armazenamento-de-arquivos-r2) | Por que os uploads não ficam no banco de dados |
-| 6 | [Esquema do banco de dados](#esquema-do-banco-de-dados) | Todas as tabelas, em SQL para copiar e colar |
+| 6 | [Esquema do banco de dados](#esquema-do-banco-de-dados) | Todas as tabelas e migrações |
 | 7 | [API](#api) | Todas as rotas HTTP |
 | 8 | [Configuração](#configuração) | Variáveis de ambiente |
 | 9 | [Model Context Protocol](#model-context-protocol-mcp) | Integração com assistentes de IA |
@@ -77,8 +80,8 @@ e português.
 
 | Camada | Produção | Desenvolvimento local |
 |---|---|---|
-| **Frontend** | React 18 + Vite 5 + TypeScript | igual |
-| **Backend** | Cloudflare Pages Functions (Hono) | Express 5 |
+| **Frontend** | React 18 + Vite 6 + TypeScript | igual |
+| **Backend** | Cloudflare Workers (Hono) | Express 5 |
 | **Banco de dados** | Cloudflare D1 | `better-sqlite3` (arquivo SQLite) |
 | **Arquivos** | Cloudflare R2 | `uploads/` em disco |
 | **IA / MCP** | Servidor oficial do Model Context Protocol (`@modelcontextprotocol/sdk`) | igual |
@@ -95,12 +98,13 @@ três coisas, e cada uma tem sua função:
 
 | O quê | Serviço da Cloudflare | Função em palavras simples | Criado em |
 |---|---|---|---|
-| O site | **Pages** | Serve o app e executa a API. É a "hospedagem". | [passo 1.4](#14-criar-o-projeto-do-pages) |
+| O site | **Workers** | Serve o app e executa a API. É a "hospedagem". | [passo 1.4](#14-criar-as-tabelas-e-fazer-o-deploy) |
 | Suas notas | **D1** | Um banco de dados SQLite. Guarda páginas, blocos e links de compartilhamento. | [passo 1.2](#12-criar-o-banco-de-dados-e-o-bucket) |
 | Suas imagens | **R2** | Armazenamento de objetos, como uma pasta privada de arquivos. | [passo 1.2](#12-criar-o-banco-de-dados-e-o-bucket) |
 
-Duas delas são "bindings" (vínculos): você as cria separadamente e depois diz ao Pages "esta variável
-é aquele banco de dados". Os nomes são fixos, e o código espera exatamente estes:
+Duas delas são "bindings" (vínculos): você as cria separadamente, e o
+[`wrangler.workers.toml`](wrangler.workers.toml) diz ao Worker "esta variável é aquele banco de
+dados". Os nomes são fixos, e o código espera exatamente estes:
 
 | Variável do binding | Aponta para | Se faltar |
 |---|---|---|
@@ -111,57 +115,30 @@ Duas delas são "bindings" (vínculos): você as cria separadamente e depois diz
 
 ## Deploy
 
-São três métodos. Todos terminam com a mesma coisa rodando em `https://markflare.pages.dev`.
-
-| | **1. Painel web** ⭐ | **2. Local** | **3. Terminal** |
+| | **1. Terminal** ⭐ | **2. Git** | **3. Local** |
 |---|---|---|---|
-| **Para quem é** | a maioria das pessoas | quem desenvolve o app | quem automatiza tudo |
-| **Precisa de terminal?** | só para `pnpm install` e o build | sim | sim |
-| **Quem faz o build** | você, ou o Pages a cada push | você | você |
-| **O esquema é aplicado** | colando SQL em um console web | com `pnpm run db:migrate:all` | com `pnpm run db:migrate:prod` |
-| **Os bindings são definidos em** | na interface do Pages | não são necessários | um `wrangler.toml` local |
-| **Para refazer o deploy** | arraste `dist/` de novo, ou faça push no Git | — | `pnpm run deploy` |
+| **Para quem é** | a maioria das pessoas | quem quer deploy a cada push | quem desenvolve o app |
+| **Quem faz o build** | você | a Cloudflare | você |
+| **O esquema é aplicado** | com `pnpm run db:migrate:prod` | igual, pelo seu terminal | com `pnpm run db:migrate:all` |
+| **Para refazer o deploy** | `pnpm run deploy` | faça push no Git | — |
 
-> **Por que não há um `wrangler.toml` no repositório** — é de propósito. Se esse arquivo existe, o
-> Cloudflare Pages deixa de permitir que você gerencie os bindings e segredos pelo painel web, e você
-> teria que manter o arquivo sincronizado. Os métodos 1 e 2 nunca precisam dele. O método 3 cria um
-> localmente; veja abaixo.
-
-**Ir para:** [1. Painel web](#1-painel-web-da-cloudflare-recomendado) ·
-[2. Local](#2-somente-local-sem-deploy) · [3. Terminal](#3-terminal-cli-wrangler)
+**Ir para:** [1. Terminal](#1-terminal-recomendado) · [2. Git](#2-deploy-a-cada-push-git) ·
+[3. Local](#3-somente-local-sem-deploy) ·
+[Migrar do Cloudflare Pages](#migrar-do-cloudflare-pages)
 
 ---
 
-### 1. Painel web da Cloudflare (recomendado)
+### 1. Terminal (recomendado)
 
-> **Tempo:** cerca de 15 minutos. **Pré-requisitos:** uma conta na Cloudflare, e `node` + `pnpm` na sua
-> máquina.
+> **Pré-requisitos:** uma conta na Cloudflare, e `node` + `pnpm` na sua máquina.
 
-#### 1.1. Obter o código e fazer o build
-
-Escolha a variante que preferir:
-
-**Variante A — fazer o build você mesmo e enviar a pasta**
+#### 1.1. Obter o código
 
 ```bash
-git clone https://github.com/<your-user>/markflare.git
+git clone https://github.com/<seu-usuario>/markflare.git
 cd markflare
 pnpm install
-pnpm run build
-```
-
-Isso gera uma pasta `dist/`. Não tem `git`? Baixe o código em **Code → Download ZIP**, extraia e
-execute o mesmo `pnpm install && pnpm run build`.
-
-**Variante B — conectar ao Git e deixar o Pages fazer o build a cada push**
-
-Envie o repositório para o GitHub e, no passo de criação do projeto, escolha **Connect to Git** em vez
-de **Upload assets**. A Cloudflare refaz o build a cada push, então você não precisa mais executar
-`pnpm run build` localmente.
-
-```bash
-git remote add origin https://github.com/<your-user>/markflare.git
-git push -u origin main
+pnpm exec wrangler login      # abre o navegador para autorizar sua conta
 ```
 
 #### 1.2. Criar o banco de dados e o bucket
@@ -196,191 +173,84 @@ de banda: muito mais do que um espaço pessoal usa.
 > **Deixe o bucket privado.** Não ative o domínio público `r2.dev`. Os arquivos são servidos pelo app, e
 > um bucket público os exporia diretamente, sem passar por ele.
 >
-> O nome em si não importa, desde que você o vincule como `BUCKET` no passo 1.5. `markflare-files` é
+> O nome em si não importa, desde que o `wrangler.workers.toml` tenha o mesmo. `markflare-files` é
 > apenas o padrão, para que estes passos possam ser copiados e colados.
 
 Em [Armazenamento de arquivos (R2)](#armazenamento-de-arquivos-r2) você encontra o motivo dessa divisão
 em dois serviços e o que fazer se estiver atualizando de uma versão que guardava os uploads no banco de
 dados.
 
-#### 1.3. Criar as tabelas
+#### 1.3. Conectar o app ao seu banco de dados
 
-Abra `markflare-db` → aba **Console**. Cole cada um dos cinco blocos abaixo e clique em **Execute**, em
-ordem. Depois execute uma única vez os comandos `ALTER TABLE` de
-[`0006_page_features.sql`](migrations/0006_page_features.sql) (veja
-[Esquema do banco de dados](#esquema-do-banco-de-dados)).
+Abra `markflare-db` no painel e copie o **Database ID** (um UUID). Cole-o em
+[`wrangler.workers.toml`](wrangler.workers.toml):
 
-Todos os blocos usam `IF NOT EXISTS`, então é seguro executar qualquer um deles novamente. O SQL completo
-também está em [`migrations/`](migrations), caso prefira aplicá-lo pelo terminal: veja
-[Esquema do banco de dados](#esquema-do-banco-de-dados).
-
-<details>
-<summary><strong>Bloco 1</strong> — <code>0001_initial.sql</code>: páginas e blocos</summary>
-
-```sql
-CREATE TABLE IF NOT EXISTS pages (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL DEFAULT 'Untitled',
-  icon TEXT NOT NULL DEFAULT '📄',
-  parent_id TEXT,
-  position INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  FOREIGN KEY (parent_id) REFERENCES pages(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS blocks (
-  id TEXT PRIMARY KEY,
-  page_id TEXT NOT NULL,
-  type TEXT NOT NULL DEFAULT 'paragraph',
-  content TEXT NOT NULL DEFAULT '',
-  checked INTEGER NOT NULL DEFAULT 0,
-  language TEXT NOT NULL DEFAULT '',
-  position INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  parent_id TEXT,
-  collapsed INTEGER NOT NULL DEFAULT 0,
-  FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_pages_parent ON pages(parent_id);
-CREATE INDEX IF NOT EXISTS idx_blocks_page ON blocks(page_id);
-CREATE INDEX IF NOT EXISTS idx_blocks_position ON blocks(page_id, position);
+```toml
+[[d1_databases]]
+binding = "DB"
+database_name = "markflare-db"
+database_id = "PASTE-YOUR-D1-DATABASE-ID"   # ← aqui
 ```
 
-</details>
+Se você deu outro nome ao bucket, mude também `bucket_name`. O ID não é um segredo: ele não serve para
+nada sem acesso à sua conta da Cloudflare.
 
-<details>
-<summary><strong>Bloco 2</strong> — <code>0002_files.sql</code>: metadados dos arquivos enviados</summary>
+> **Não apague a linha `database_id`.** Sem ela, o Wrangler pode criar um banco de dados novo e vazio em
+> vez de usar o seu.
 
-```sql
-CREATE TABLE IF NOT EXISTS files (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  mime_type TEXT NOT NULL,
-  size INTEGER NOT NULL DEFAULT 0,
-  storage TEXT NOT NULL DEFAULT 'r2',
-  page_id TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE SET NULL
-);
+#### 1.4. Criar as tabelas e fazer o deploy
 
-CREATE INDEX IF NOT EXISTS idx_files_page ON files(page_id);
+```bash
+pnpm run db:migrate:prod      # cria as tabelas no D1
+pnpm run deploy               # faz o build e publica o Worker
 ```
 
-</details>
+#### 1.5. Definir os segredos
 
-<details>
-<summary><strong>Bloco 3</strong> — <code>0003_workspace.sql</code>: nome e ícone da barra lateral</summary>
+O login só funciona depois que o Worker tiver estes três valores:
 
-```sql
-CREATE TABLE IF NOT EXISTS workspace (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  name TEXT NOT NULL DEFAULT 'My Workspace',
-  icon TEXT NOT NULL DEFAULT '📋',
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-INSERT OR IGNORE INTO workspace (id, name, icon) VALUES (1, 'My Workspace', '📋');
-```
-
-</details>
-
-<details>
-<summary><strong>Bloco 4</strong> — <code>0004_shares.sql</code>: tokens dos links públicos</summary>
-
-```sql
-CREATE TABLE IF NOT EXISTS page_shares (
-  page_id TEXT PRIMARY KEY,
-  token TEXT NOT NULL UNIQUE,
-  revoked INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_page_shares_token ON page_shares(token);
-```
-
-</details>
-
-<details>
-<summary><strong>Bloco 5</strong> — <code>0005_api_tokens.sql</code>: tokens para o servidor MCP</summary>
-
-```sql
-CREATE TABLE IF NOT EXISTS api_tokens (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL DEFAULT 'MCP Token',
-  token TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  expires_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_api_tokens_id ON api_tokens(id);
-```
-
-</details>
-
-#### 1.4. Criar o projeto do Pages
-
-**Workers & Pages → Create application → Pages**
-
-- **Upload assets** (variante A): nome do projeto `markflare`, branch de produção `main`, e arraste sua
-  pasta `dist/` para a área de upload.
-- **Connect to Git** (variante B): escolha sua conta do GitHub e o repositório `markflare`, nome do
-  projeto `markflare`, branch de produção `main`.
-
-Se você escolheu **Connect to Git**, defina o seguinte na tela de configuração do build, pois os campos
-não vêm preenchidos:
-
-- **Build command**: `pnpm run build` ← obrigatório. Se ficar em branco, o Pages pula o build por
-  completo e falha, porque `functions/` precisa das dependências instaladas.
-- **Build output directory**: `dist`
-- **Root directory**: deixe em branco
-
-A Cloudflare detecta `functions/api/[[route]].ts` automaticamente e o publica como sua API.
-
-#### 1.5. Conectar os bindings e os segredos
-
-Em **Settings → Functions**:
-
-- **Compatibility date** → `2024-09-01`
-- **D1 database bindings → Add**:
-  - Variable name: `DB`
-  - D1 database: `markflare-db`
-- **R2 bucket bindings → Add**:
-  - Variable name: `BUCKET`
-  - R2 bucket: `markflare-files`
-
-Em **Settings → Variables and secrets → Add** (use o tipo **Encrypt**, não Plaintext):
-
-| Variável | Valor |
+| Segredo | Valor |
 |---|---|
-| `AUTH_USERNAME` | o usuário com que você fará login |
+| `AUTH_USERNAME` | o usuário com que você vai entrar |
 | `AUTH_PASSWORD` | a senha dele; use uma forte |
 | `AUTH_SECRET` | uma string aleatória longa; trocá-la invalida todas as sessões |
 
-Gere `AUTH_SECRET` com:
+Gere o `AUTH_SECRET` com `openssl rand -hex 32`. Cada comando pede o valor:
 
 ```bash
-openssl rand -hex 32
+pnpm exec wrangler secret put AUTH_USERNAME -c wrangler.workers.toml
+pnpm exec wrangler secret put AUTH_PASSWORD -c wrangler.workers.toml
+pnpm exec wrangler secret put AUTH_SECRET -c wrangler.workers.toml
 ```
 
-> **Importante:** o Pages injeta os bindings e segredos no Worker no **próximo deploy**. Se o login falhar
-> com `503` logo depois de adicioná-los, force um novo deploy: envie um commit vazio ou clique em **Retry
-> deployment** no build mais recente.
+Você também pode adicioná-los no painel, em **Settings → Variables and secrets** do Worker, com o tipo
+**Secret**.
 
 #### 1.6. Pronto
 
-Seu site está no ar em `https://markflare.pages.dev`. Faça login com o `AUTH_USERNAME` e o
-`AUTH_PASSWORD` que você acabou de definir.
+Seu site está em `https://markflare.<seu-subdominio>.workers.dev`. Entre com o usuário e a senha que você
+acabou de definir.
 
-**Domínio próprio (opcional):** **Custom domains → Set up a custom domain** e siga as instruções. A
-Cloudflare emite o certificado automaticamente.
+**Domínio próprio (opcional):** no Worker, **Settings → Domains & Routes → Add**.
 
 ---
 
-### 2. Somente local (sem deploy)
+### 2. Deploy a cada push (Git)
+
+Faça uma vez os passos 1.1 a 1.5, salve o `wrangler.workers.toml` com o ID do seu banco de dados no seu
+próprio repositório e conecte-o ao Worker em **Settings → Builds**:
+
+- **Build command**: `pnpm run build`
+- **Deploy command**: `npx wrangler deploy -c wrangler.workers.toml`
+- **Builds for non-production branches**: desativado
+
+O comando de deploy padrão não funciona aqui, porque o arquivo de configuração tem um nome próprio. As
+migrações não são aplicadas no push: execute `pnpm run db:migrate:prod` antes de enviar uma versão que
+adicione alguma.
+
+---
+
+### 3. Somente local (sem deploy)
 
 Use para trabalhar no Markflare sem publicar nada na internet. Não há projeto na Cloudflare, nem D1, nem
 R2: o servidor local usa um arquivo SQLite e uma pasta em disco.
@@ -400,77 +270,30 @@ Há mais detalhes em [Rodar localmente](#rodar-localmente).
 
 ---
 
-### 3. Terminal (CLI `wrangler`)
+### Migrar do Cloudflare Pages
 
-Este método automatiza todo o deploy. Como os bindings são gerenciados por um arquivo de configuração em
-vez do painel web, ele precisa de um `wrangler.toml` local, e é por isso que o repositório não inclui um.
+As versões anteriores usavam o Pages. Ele continua funcionando, mas a Cloudflare agora leva as novidades
+para o Workers. Suas notas e arquivos não mudam de lugar: o Worker usa o mesmo banco de dados D1 e o mesmo
+bucket do R2.
 
-#### 3.1. Fazer o build
+1. Atualize primeiro o site do Pages para esta versão, para que o banco de dados tenha todas as tabelas.
+2. Coloque o ID do seu banco de dados **existente** em `wrangler.workers.toml`
+   ([passo 1.3](#13-conectar-o-app-ao-seu-banco-de-dados)), e o nome do seu bucket se não for
+   `markflare-files`.
+3. Execute `pnpm run deploy`. Pule o `pnpm run db:migrate:prod` se você criou as tabelas à mão: ele
+   tentaria executar a `0006` de novo e falharia.
+4. Defina os três segredos ([passo 1.5](#15-definir-os-segredos)). Use o mesmo `AUTH_SECRET` para que seus
+   tokens de API/MCP continuem válidos.
+5. Abra o endereço `workers.dev`, entre e confira suas páginas e imagens. Os dois sites compartilham os
+   dados, então o que você editar ou excluir em um muda no outro.
+6. Se você usa um domínio próprio, remova-o do projeto do Pages e adicione-o ao Worker. Sem ele, o endereço
+   muda: os links já compartilhados e o `MARKFLARE_URL` do seu cliente MCP precisam do novo.
+7. Quando tudo funcionar, desconecte o Git do projeto do Pages ou exclua o projeto. Não exclua o banco de
+   dados D1 nem o bucket do R2.
 
-```bash
-git clone https://github.com/<your-user>/markflare.git
-cd markflare
-pnpm install
-pnpm run build
-```
-
-#### 3.2. Criar o banco de dados e o bucket do projeto
-
-São as mesmas duas peças do [passo 1.2](#12-criar-o-banco-de-dados-e-o-bucket), e aqui também são criadas
-pelo painel web.
-
-**O banco de dados (D1)** — **Workers & Pages → D1 SQL databases → Create database**, com o nome
-`markflare-db`. Abra-o e copie o **Database ID** (um UUID): você vai precisar dele no passo 3.3.
-
-**O bucket de arquivos (R2)** — **R2 → Overview → Create bucket**, com o nome `markflare-files`. Deixe-o
-privado; aqui também não há motivo para expô-lo.
-
-#### 3.3. Criar um `wrangler.toml` local
-
-Na raiz do projeto:
-
-```toml
-name = "markflare"
-compatibility_date = "2024-09-01"
-pages_build_output_dir = "dist"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "markflare-db"
-database_id = "COLE-AQUI-SEU-UUID-DO-D1"   # ← o UUID do passo 3.2
-
-[[r2_buckets]]
-binding = "BUCKET"
-bucket_name = "markflare-files"
-```
-
-**Não faça commit deste arquivo**: ele contém o UUID do D1 específico do seu projeto.
-
-#### 3.4. Aplicar o esquema
-
-```bash
-pnpm run db:migrate:prod
-```
-
-Isso executa `wrangler d1 migrations apply markflare-db --remote`, que lê em ordem todos os arquivos de
-`migrations/` e os aplica em um único lote.
-
-#### 3.5. Fazer o deploy
-
-```bash
-pnpm run deploy
-```
-
-Equivale a `pnpm run build && wrangler pages deploy dist`. O projeto do Pages é criado no primeiro deploy
-se ainda não existir.
-
-#### 3.6. Definir os segredos
-
-O deploy funciona, mas o login não vai funcionar até você adicionar os três valores `AUTH_*`. Também neste
-método eles ficam no painel web: **Settings → Variables and secrets → Add** (tipo **Encrypt**):
-`AUTH_USERNAME`, `AUTH_PASSWORD`, `AUTH_SECRET`.
-
-**Domínio próprio (opcional):** **Custom domains → Set up a custom domain**.
+Para continuar fazendo deploy no Pages enquanto isso, faça push no repositório conectado como antes, ou
+execute `pnpm run deploy:pages`. A entrada do Pages é `functions/api/[[route]].ts`; as duas plataformas
+executam a mesma API, `worker/api.ts`.
 
 ---
 
@@ -483,7 +306,7 @@ no Markflare.
 |---|---|---|
 | Banco de dados | D1 | SQLite em `data/markflare.db` |
 | Uploads | bucket do R2 | `uploads/` em disco |
-| API | Pages Function | Express em `:3000` |
+| API | Worker | Express em `:3000` |
 
 ```bash
 pnpm run dev          # os dois servidores, com hot reload
@@ -497,6 +320,8 @@ pnpm run dev:web      # somente o frontend
 | `pnpm run build` | verifica os tipos e gera o build em `dist/` |
 | `pnpm run db:migrate:all` | aplica as migrações ao arquivo SQLite local |
 | `pnpm run db:migrate:prod` | aplica as migrações ao D1 remoto |
+| `pnpm run preview` | roda o app compilado no ambiente do Workers, com D1 e R2 locais |
+| `pnpm run deploy` | faz o build e publica o Worker |
 | `pnpm run mcp` | inicia o servidor MCP |
 | `pnpm run test:mcp` | executa os testes do MCP |
 
@@ -588,10 +413,11 @@ uma transação. São idempotentes, exceto as que usam `ALTER TABLE` (veja a not
 Para aplicá-las a um D1 remoto pelo terminal:
 
 ```bash
-pnpm run db:migrate:prod     # wrangler d1 migrations apply markflare-db --remote
+pnpm run db:migrate:prod     # wrangler d1 migrations apply DB --remote
 ```
 
-Para aplicá-las à mão no painel web, use os cinco blocos do [passo 1.3](#13-criar-as-tabelas).
+Para aplicá-las à mão no painel web, abra `markflare-db` → **Console** e execute cada arquivo de
+[`migrations/`](migrations) uma única vez, em ordem.
 
 > **Limitação do D1** — o SQLite não tem `ADD COLUMN IF NOT EXISTS`, e o D1 não tem `DROP COLUMN`. Qualquer
 > migração futura que mude a estrutura de uma tabela precisa usar o padrão de reconstrução: criar
@@ -663,9 +489,9 @@ cp .env.example .dev.vars
 | `markflare_DB_PATH` | não | Altera o caminho do SQLite local (padrão `./data/markflare.db`) |
 | `MARKFLARE_HOST` | não | Endereço em que o servidor local escuta (padrão `127.0.0.1`, só esta máquina) |
 
-**Local** — tanto o `wrangler pages dev` quanto o servidor Express local leem `.dev.vars`.
+**Local** — tanto o `wrangler dev` quanto o servidor Express local leem `.dev.vars`.
 
-**Produção** — defina os mesmos três valores `AUTH_*` como segredos do tipo **Encrypt** no painel da
+**Produção** — defina os mesmos três valores `AUTH_*` como valores do tipo **Secret** no painel da
 Cloudflare, em **Settings → Variables and secrets**.
 
 ---
@@ -673,7 +499,7 @@ Cloudflare, em **Settings → Variables and secrets**.
 ## Model Context Protocol (MCP)
 
 O Markflare inclui um servidor MCP, para que assistentes de IA possam ler e escrever no seu espaço. Requer a
-tabela `api_tokens` ([bloco 5](#13-criar-as-tabelas)).
+tabela `api_tokens` ([`0005_api_tokens.sql`](migrations/0005_api_tokens.sql)).
 
 Gere um token no app em **Account & Settings → API / MCP Token** e depois:
 
@@ -700,7 +526,7 @@ inglês).
 - **Tokens de API** — o token completo aparece uma única vez, ao ser criado; o banco guarda só uma
   prévia. Um token de API não pode criar, listar nem revogar tokens.
 - **Cabeçalhos de segurança** — `public/_headers` define uma Content-Security-Policy e os cabeçalhos
-  usuais no Pages. Um novo provedor de conteúdo incorporado precisa da sua origem em `frame-src`.
+  usuais para o app. Um novo provedor de conteúdo incorporado precisa da sua origem em `frame-src`.
 - **Links públicos** — tokens de 128 bits, gerados de novo a cada reativação. As requisições dos visitantes
   ficam restritas à árvore de descendentes do link, então não é possível subir para páginas superiores.
 - **Excluir páginas** — excluir uma página em cascata também remove seus blocos, os arquivos que eles usavam
@@ -714,11 +540,11 @@ inglês).
 - **pnpm** — é o gerenciador de pacotes de todo o projeto (o lockfile é `pnpm-lock.yaml`), pela resolução
   estrita sem dependências fantasmas, pelo armazenamento endereçado por conteúdo que economiza disco entre
   projetos e pelas instalações mais rápidas. `pnpm.onlyBuiltDependencies` em `package.json` autoriza os poucos
-  pacotes que precisam de scripts de build (`better-sqlite3`, `esbuild`, `sharp`, `workerd`). Como o Pages
-  executa `npm install` por padrão em um projeto pnpm, o `package.json` declara
-  `"packageManager": "pnpm@10.11.1"` para que o Corepack escolha o pnpm automaticamente. Todos os comandos
+  pacotes que precisam de scripts de build (`better-sqlite3`, `esbuild`, `sharp`, `workerd`). O
+  `package.json` declara `"packageManager": "pnpm@10.11.1"`, então os builds da Cloudflare também usam pnpm. Todos os comandos
   deste README são `pnpm …`, nunca `npm …`.
-- **Sem `wrangler.toml` no repositório** — veja [Deploy](#deploy).
+- **`wrangler.workers.toml`, não `wrangler.toml`** — um projeto do Pages conectado ao repositório leria o
+  `wrangler.toml` e deixaria de permitir que você gerencie os bindings pelo painel.
 
 ---
 

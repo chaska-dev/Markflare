@@ -46,7 +46,7 @@ You can generate a token in two ways:
 
 | Variable | Description |
 |---|---|
-| `MARKFLARE_URL` | Base URL of your Markflare instance (e.g. `http://localhost:3000` or `https://your-app.pages.dev`). |
+| `MARKFLARE_URL` | Base URL of your Markflare instance (e.g. `http://localhost:3000` or `https://markflare.your-subdomain.workers.dev`). |
 | `MARKFLARE_API_TOKEN` | Dedicated API token generated from the UI or CLI (Recommended). |
 | `MARKFLARE_USERNAME` | Username fallback (if no token is provided). |
 | `MARKFLARE_PASSWORD` | Password fallback (if no token is provided). |

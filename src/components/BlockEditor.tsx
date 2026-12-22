@@ -44,6 +44,7 @@ import { useBlockSelection } from '../hooks/useBlockSelection';
 import { imageUrlFromText, imageUrlFromDrop, hasWebImageTypes, webUrlFromText } from '../utils/webImage';
 import { blockUrl, linkMarkdown, linkUrlFromText } from '../utils/bookmark';
 import { embedFromUrl } from '../utils/embed';
+import { blockSaves } from '../utils/blockSaves';
 import { usePageContext } from '../contexts/PageContext';
 import { useLanguage } from '../i18n/LanguageContext';
 // Shared markdown parser (same module used by the backend on import). Used to
@@ -54,38 +55,6 @@ import { parseMarkdownToBlocks } from '../../server/shared/markdown';
 interface Props {
   pageId: string;
   initialBlocks: BlockType[];
-}
-
-// Debounce + flush: batches changes so we don't hammer the server, but ensures
-// that on editor unmount (page navigation, refresh, tab close) the latest
-// pending change is persisted. Fixes the bug where the user typed and
-// navigated before the 500ms debounce fired.
-function debounceWithFlush<T extends (...args: any[]) => any>(fn: T, ms: number) {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let pendingArgs: Parameters<T> | null = null;
-  const wrapped = (...args: Parameters<T>) => {
-    pendingArgs = args;
-    if (timer !== null) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      const a = pendingArgs;
-      pendingArgs = null;
-      if (a) fn(...a);
-    }, ms);
-  };
-  const flush = () => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-      const a = pendingArgs;
-      pendingArgs = null;
-      if (a) {
-        // fire-and-forget; flush is synchronous from the caller.
-        Promise.resolve(fn(...a)).catch(() => {});
-      }
-    }
-  };
-  return { debounced: wrapped, flush };
 }
 
 // Tree helpers.
@@ -243,7 +212,6 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
   const blockRefs = useRef<Record<string, HTMLElement>>({});
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingUploadRef = useRef<{ id: string, type: BType } | null>(null);
-  const updaterRef = useRef<ReturnType<typeof debounceWithFlush> | null>(null);
 
   // A file dragged over the editor lights up a drop overlay, so the gesture
   // reads as "this will upload" instead of silently doing nothing. The depth
@@ -285,7 +253,6 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     pageId,
     blocksRef,
     setBlocks,
-    updaterRef,
     inflightCreatesRef,
     discardJob: id => discardJob(id),
     visibleIds: () => visibleIdsRef.current,
@@ -349,7 +316,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     if (ids.length === 0) return;
     const set = new Set(ids);
     setBlocks(prev => prev.map(b => set.has(b.id) ? { ...b, collapsed: false } : b));
-    for (const id of ids) persistNow(id, { collapsed: false });
+    for (const id of ids) void blockSaves.save(id, { collapsed: false });
   };
 
   // Load initialBlocks when page changes (also on first mount).
@@ -359,27 +326,14 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
       parent_id: b.parent_id ?? null,
       collapsed: b.collapsed ?? false,
       props: b.props ?? {},
+      // Edits from an earlier visit that haven't reached the server yet.
+      ...blockSaves.unsaved(b.id),
     })));
-    // Flush pending updates from the previous page.
-    updaterRef.current?.flush();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageId]);
 
-  // Debounced updater: created once per page. Flush on unmount or unload.
-  useEffect(() => {
-    const u = debounceWithFlush(async (id: string, data: any) => {
-      try {
-        await api.blocks.update(id, data);
-      } catch (e) {
-        console.error('Failed to update block', e);
-      }
-    }, 500);
-    updaterRef.current = u;
-    return () => {
-      u.flush();
-      updaterRef.current = null;
-    };
-  }, [pageId]);
+  // Save what is pending when the page changes or the editor goes away.
+  useEffect(() => () => blockSaves.flush(), [pageId]);
 
   // Ctrl/Cmd + / toggles the shortcuts cheat sheet. Listens on the document so
   // it works whether or not a block has focus.
@@ -396,9 +350,9 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
 
   // Flush on tab close or page hidden.
   useEffect(() => {
-    const onBeforeUnload = () => updaterRef.current?.flush();
+    const onBeforeUnload = () => blockSaves.flush(true);
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') updaterRef.current?.flush();
+      if (document.visibilityState === 'hidden') blockSaves.flush(true);
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     document.addEventListener('visibilitychange', onVisibility);
@@ -440,9 +394,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     // editor) is its own history entry.
     if (history.baselineContent(id) === undefined) recordUpdate(id, { content });
     setBlocks(prev => prev.map(b => b.id === id ? { ...b, content } : b));
-    if (!id.startsWith('temp-')) {
-      updaterRef.current?.debounced(id, { content });
-    }
+    blockSaves.queue(id, { content });
   };
 
   // Open, update or close the page picker based on the text before the caret.
@@ -517,17 +469,13 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
   const handleCheckedChange = (id: string, checked: boolean) => {
     recordUpdate(id, { checked });
     setBlocks(prev => prev.map(b => b.id === id ? { ...b, checked } : b));
-    if (!id.startsWith('temp-')) {
-      updaterRef.current?.debounced(id, { checked });
-    }
+    blockSaves.queue(id, { checked });
   };
 
   const handleLanguageChange = (id: string, language: string) => {
     recordUpdate(id, { language });
     setBlocks(prev => prev.map(b => b.id === id ? { ...b, language } : b));
-    if (!id.startsWith('temp-')) {
-      updaterRef.current?.debounced(id, { language });
-    }
+    blockSaves.queue(id, { language });
   };
 
   // Replace a block's props bag (image width / alignment / caption). The editor
@@ -537,14 +485,8 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
   const handlePropsChange = (id: string, props: BlockProps, options?: { record?: boolean }) => {
     if (options?.record !== false) recordUpdate(id, { props });
     setBlocks(prev => prev.map(b => b.id === id ? { ...b, props } : b));
-    if (!id.startsWith('temp-')) {
-      // A discrete action, not typing: save it now instead of leaving it in
-      // the single debounce slot, where the next keystroke in another block
-      // would replace it.
-      updaterRef.current?.flush();
-      updaterRef.current?.debounced(id, { props });
-      updaterRef.current?.flush();
-    }
+    // A discrete action, not typing: save it now.
+    void blockSaves.save(id, { props });
   };
 
   // Block color from the format toolbar. 'default' clears it.
@@ -601,9 +543,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
   const handleToggleCollapse = useCallback((id: string) => {
     setBlocks(prev => prev.map(b => b.id === id ? { ...b, collapsed: !b.collapsed } : b));
     const target = blocks.find(b => b.id === id);
-    if (target && !id.startsWith('temp-')) {
-      updaterRef.current?.debounced(id, { collapsed: !target.collapsed });
-    }
+    if (target) blockSaves.queue(id, { collapsed: !target.collapsed });
   }, [blocks]);
 
   // Paste-to-multiple-blocks.
@@ -621,7 +561,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
   //
   // Outcome:
   //   - The current block becomes the FIRST parsed block (type change applied
-  //     if needed, via setBlocks + updaterRef).
+  //     if needed, via setBlocks + blockSaves).
   //   - If detectedTitle exists and the current block is empty → use the
   //     detected title as heading1 instead of the first parsed block.
   //   - Remaining parsed blocks are inserted AFTER the current block; their
@@ -656,9 +596,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
         recordUpdate(blockId, { type: 'image', content: imageUrl });
         history.rebase(blockId, imageUrl);
         setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, type: 'image', content: imageUrl } : b));
-        if (!blockId.startsWith('temp-')) {
-          updaterRef.current?.debounced(blockId, { type: 'image', content: imageUrl });
-        }
+        blockSaves.queue(blockId, { type: 'image', content: imageUrl });
         setTimeout(() => blockRefs.current[blockId]?.focus(), 0);
         return;
       }
@@ -675,9 +613,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
         recordUpdate(blockId, { content: markdown });
         history.rebase(blockId, markdown);
         setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, content: markdown } : b));
-        if (!blockId.startsWith('temp-')) {
-          updaterRef.current?.debounced(blockId, { content: markdown });
-        }
+        blockSaves.queue(blockId, { content: markdown });
         const rect = el.getBoundingClientRect();
         setPasteMenu({ blockId, url: linkUrl, anchor: { top: rect.top, bottom: rect.bottom, left: rect.left } });
         // The text is rendered as a link only while the block is not focused;
@@ -722,14 +658,10 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     // menu). Otherwise we update type + content together.
     if (newType === current.type) {
       setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, content: newContent } : b));
-      if (!blockId.startsWith('temp-')) {
-        updaterRef.current?.debounced(blockId, { content: newContent });
-      }
+      blockSaves.queue(blockId, { content: newContent });
     } else {
       setBlocks(prev => prev.map(b => b.id === blockId ? { ...b, type: newType, content: newContent } : b));
-      if (!blockId.startsWith('temp-')) {
-        updaterRef.current?.debounced(blockId, { type: newType, content: newContent });
-      }
+      blockSaves.queue(blockId, { type: newType, content: newContent });
     }
 
     // Only 1 parsed block → the current block already holds it all. Focus at
@@ -797,14 +729,15 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     // The temp → real-id swap follows the createBlock pattern.
     const promises = tempBlocks.map(async (tempBlock): Promise<BlockType | null> => {
       try {
-        const res = await api.blocks.create(pageId, {
+        const res = await blockSaves.create(pageId, {
           type: tempBlock.type,
           content: tempBlock.content,
           position: tempBlock.position,
-          parent_id: tempBlock.parent_id,
+          parent_id: await savedParentId(tempBlock.parent_id),
         });
         history.noteSwap(tempBlock.id, res.block.id);
-        setBlocks(prev => prev.map(b => b.id === tempBlock.id ? res.block : b));
+        const saved: BlockType = { ...res.block, ...blockSaves.adopt(tempBlock.id, res.block.id) };
+        setBlocks(prev => prev.map(b => b.id === tempBlock.id ? saved : b));
         if (blockRefs.current[tempBlock.id]) {
           blockRefs.current[res.block.id] = blockRefs.current[tempBlock.id];
           delete blockRefs.current[tempBlock.id];
@@ -841,6 +774,12 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
       }
     }, 0);
   }, [blocks, pageId]);
+
+  // The server id of a parent that may still be being created itself.
+  const savedParentId = async (parentId: string | null): Promise<string | null> => {
+    if (!parentId?.startsWith('temp-')) return parentId;
+    return (await inflightCreatesRef.current.get(parentId))?.id ?? history.resolveId(parentId);
+  };
 
   const createBlock = async (
     afterId: string | null,
@@ -896,20 +835,19 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     }, 0);
 
     const persist = (async () => {
-      const res = await api.blocks.create(pageId, { type, content, position: newPosition, parent_id: parentId, language });
+      const res = await blockSaves.create(pageId, { type, content, position: newPosition, parent_id: await savedParentId(parentId), language });
       history.noteSwap(newId, res.block.id);
       // Same React key under the new id: the block keeps focus and its DOM.
       stableKeysRef.current.set(res.block.id, stableKeysRef.current.get(newId) ?? newId);
-      // Text typed while the block was being saved only exists locally (edits of
-      // temp blocks aren't sent): keep it and save it now.
-      const typed = blocksRef.current.find(b => b.id === newId)?.content;
-      if (typed !== undefined && typed !== content) updaterRef.current?.debounced(res.block.id, { content: typed });
+      // Edits made while the block was being created are sent now; the local
+      // copy keeps them.
+      const saved: BlockType = { ...res.block, ...blockSaves.adopt(newId, res.block.id) };
       // An upload may have taken over this block while the request was in
       // flight (e.g. /image right after Enter): keep what it shows locally and
       // let its bookkeeping follow the new id.
       const hasUpload = jobsRef.current.has(newId);
       setBlocks(prev => prev.map(b => b.id === newId
-        ? (hasUpload ? { ...res.block, type: b.type, content: b.content, language: b.language } : { ...res.block, content: b.content })
+        ? (hasUpload ? { ...saved, type: b.type, content: b.content, language: b.language } : { ...saved, content: b.content })
         : b));
       if (hasUpload) rekeyUpload(newId, res.block.id);
       if (blockRefs.current[newId]) {
@@ -1048,32 +986,10 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     recordUpdate(id, { type: newType, content: newContent, ...(propsChanged ? { props } : {}) });
     history.rebase(id, newContent);
 
-    // Optimistic update: local state first, then backend. If the request
-    // fails the user still sees the local change; we log for debugging.
+    // Optimistic update: local state first, then backend.
     setBlocks(prev => prev.map(b => b.id === id ? { ...b, type: newType, content: newContent, ...(propsChanged ? { props } : {}) } : b));
 
-    if (!id.startsWith('temp-')) {
-      try {
-        await api.blocks.update(id, { type: newType, content: newContent, ...(propsChanged ? { props } : {}) });
-      } catch (e) {
-        console.error('Failed to transform block', e);
-      }
-    }
-  };
-
-  // Save a change right away instead of through the debounced updater. That one
-  // only remembers its last call, so a position change would replace a pending
-  // content edit and lose it.
-  const persistNow = (id: string, data: Parameters<typeof api.blocks.update>[1]) => {
-    const send = (realId: string) =>
-      api.blocks.update(realId, data).catch(e => console.error('Failed to update block', e));
-    if (!id.startsWith('temp-')) {
-      updaterRef.current?.flush();
-      void send(id);
-    } else {
-      // Still being created: apply the change once the server id is known.
-      void inflightCreatesRef.current.get(id)?.then(real => (real ? send(real.id) : undefined));
-    }
+    await blockSaves.save(id, { type: newType, content: newContent, ...(propsChanged ? { props } : {}) });
   };
 
   // Move a block (with its subtree) one slot among its siblings.
@@ -1099,7 +1015,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     if (newPosition !== target.position && newPosition !== beyond?.position) {
       recordUpdate(id, { position: newPosition });
       setBlocks(prev => prev.map(b => b.id === id ? { ...b, position: newPosition } : b));
-      persistNow(id, { position: newPosition });
+      void blockSaves.save(id, { position: newPosition });
     } else {
       // Neighbours share a position, so there is no room between them:
       // renumber the whole level instead.
@@ -1111,11 +1027,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
         return update ? [update] : [];
       }));
       setBlocks(prev => prev.map(b => renumbered.has(b.id) ? { ...b, position: renumbered.get(b.id)! } : b));
-      const saved = order
-        .filter(b => !b.id.startsWith('temp-'))
-        .map(b => ({ id: b.id, position: renumbered.get(b.id)! }));
-      updaterRef.current?.flush();
-      api.blocks.reorder(saved).catch(e => console.error('Failed to reorder blocks', e));
+      void blockSaves.savePositions(order.map(b => ({ id: b.id, position: renumbered.get(b.id)! })));
     }
     // Reordering moves the DOM node, which drops focus.
     focusBlock(id, caret);
@@ -1143,7 +1055,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
             if (!parent) throw new Error('Parent block was not saved');
             parentId = parent.id;
           }
-          const res = await api.blocks.create(pageId, {
+          const res = await blockSaves.create(pageId, {
             type: copy.type,
             content: copy.content,
             position: copy.position,
@@ -1154,8 +1066,11 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
           let saved = res.block;
           // create() doesn't take these two.
           if (copy.checked || copy.collapsed) {
-            saved = (await api.blocks.update(saved.id, { checked: copy.checked, collapsed: copy.collapsed })).block;
+            const extra = { checked: copy.checked, collapsed: copy.collapsed };
+            void blockSaves.save(saved.id, extra);
+            saved = { ...saved, ...extra };
           }
+          saved = { ...saved, ...blockSaves.adopt(copy.id, saved.id) };
           const hadFocus = document.activeElement === blockRefs.current[copy.id];
           history.noteSwap(copy.id, saved.id);
           if (isContainerType(saved.type)) stableKeysRef.current.set(saved.id, stableKeysRef.current.get(copy.id) ?? copy.id);
@@ -1369,9 +1284,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
         const parent = blocks.find(b => b.id === current.parent_id);
         if (parent && parent.collapsed) {
           setBlocks(prev => prev.map(b => b.id === parent.id ? { ...b, collapsed: false } : b));
-          if (!parent.id.startsWith('temp-')) {
-            updaterRef.current?.debounced(parent.id, { collapsed: false });
-          }
+          blockSaves.queue(parent.id, { collapsed: false });
         }
       }
       return;
@@ -1557,10 +1470,6 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
     const content = uploaded.id;
     // The stored name doubles as the image's alt text and the file block's label.
     const language = uploaded.name;
-    // A pending debounced edit of the same block would otherwise land after
-    // this update and overwrite it.
-    updaterRef.current?.flush();
-
     const oldId = job.blockId;
     let created: BlockType | null = null;
     if (!job.persisted) {
@@ -1585,7 +1494,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
       const pending = inflightCreatesRef.current.get(oldId);
       if (pending) await pending;
       if (job.blockId.startsWith('temp-')) throw new Error('Block was not saved');
-      await api.blocks.update(job.blockId, { type: job.kind, content, language });
+      await blockSaves.save(job.blockId, { type: job.kind, content, language });
     }
 
     jobsRef.current.delete(job.blockId);
@@ -1834,9 +1743,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
         const newContent = newPage.id;
         recordSlash(id, { type: 'subpage', content: newContent });
         setBlocks(prev => prev.map(b => b.id === id ? { ...b, type: 'subpage', content: newContent } : b));
-        if (!id.startsWith('temp-')) {
-          updaterRef.current?.debounced(id, { type: 'subpage', content: newContent });
-        }
+        blockSaves.queue(id, { type: 'subpage', content: newContent });
       } catch (e) {
         console.error('Failed to create subpage block', e);
       }
@@ -1851,9 +1758,7 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
       const newContent = JSON.stringify(defaultTable);
       recordSlash(id, { type: 'table', content: newContent });
       setBlocks(prev => prev.map(b => b.id === id ? { ...b, type: 'table', content: newContent } : b));
-      if (!id.startsWith('temp-')) {
-        updaterRef.current?.debounced(id, { type: 'table', content: newContent });
-      }
+      blockSaves.queue(id, { type: 'table', content: newContent });
       setSlashMenu(prev => ({ ...prev, visible: false }));
       return;
     }
@@ -1872,18 +1777,14 @@ export function BlockEditor({ pageId, initialBlocks }: Props) {
         return createBlock(id, 'paragraph', '', id);
       });
       setBlocks(prev => prev.map(b => b.id === id ? { ...b, type: 'paragraph', content: '' } : b));
-      if (!id.startsWith('temp-')) {
-        updaterRef.current?.debounced(id, { type: 'paragraph', content: '' });
-      }
+      blockSaves.queue(id, { type: 'paragraph', content: '' });
       await creating;
       return;
     }
 
     recordSlash(id, { type, content: '' });
     setBlocks(prev => prev.map(b => b.id === id ? { ...b, type, content: '' } : b));
-    if (!id.startsWith('temp-')) {
-      updaterRef.current?.debounced(id, { type, content: '' });
-    }
+    blockSaves.queue(id, { type, content: '' });
 
     setSlashMenu(prev => ({ ...prev, visible: false }));
 

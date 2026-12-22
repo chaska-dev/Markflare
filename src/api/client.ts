@@ -195,8 +195,8 @@ export const api = {
   blocks: {
     create: (pageId: string, data: { type: string; content?: string; position: number; parent_id?: string | null; language?: string; props?: BlockProps }) =>
       request<{ block: Block }>(`/pages/${pageId}/blocks`, { method: 'POST', body: JSON.stringify(data) }),
-    update: (id: string, data: Partial<Pick<Block, 'content' | 'type' | 'checked' | 'language' | 'position' | 'parent_id' | 'collapsed' | 'props'>>) =>
-      request<{ block: Block }>(`/blocks/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    update: (id: string, data: Partial<Pick<Block, 'content' | 'type' | 'checked' | 'language' | 'position' | 'parent_id' | 'collapsed' | 'props'>>, opts?: { keepalive?: boolean }) =>
+      request<{ block: Block }>(`/blocks/${id}`, { method: 'PUT', body: JSON.stringify(data), keepalive: opts?.keepalive }),
     // `keepFile` leaves the upload of an image/file block in storage, so that
     // undoing the delete can bring the block back with its file.
     delete: (id: string, opts?: { keepFile?: boolean }) =>

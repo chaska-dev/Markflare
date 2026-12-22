@@ -510,6 +510,10 @@ export const en = {
   'page.moreActions': 'More actions',
   'page.fullWidth': 'Full width',
   'page.standardWidth': 'Standard width',
+  'save.retrying': "Some changes aren't saved yet. Retrying…",
+  'save.retryNow': 'Retry now',
+  'save.rejected': "The server rejected a change, so it wasn't saved.",
+  'save.dismiss': 'Dismiss',
 };
 
 export type TranslationKey = keyof typeof en;

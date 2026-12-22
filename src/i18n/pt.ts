@@ -508,4 +508,8 @@ export const pt: Record<TranslationKey, string> = {
   'page.moreActions': 'Mais ações',
   'page.fullWidth': 'Largura total',
   'page.standardWidth': 'Largura padrão',
+  'save.retrying': 'Há alterações não salvas. Tentando novamente…',
+  'save.retryNow': 'Tentar agora',
+  'save.rejected': 'O servidor recusou uma alteração e ela não foi salva.',
+  'save.dismiss': 'Fechar',
 };
