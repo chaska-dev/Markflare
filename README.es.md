@@ -14,8 +14,8 @@ Un espacio de notas por bloques, autoalojado, que funciona por completo sobre **
 </div>
 
 Páginas con subpáginas anidadas, listas de tareas, bloques de código, tablas, enlaces
-públicos para compartir, subida de imágenes y archivos, y una interfaz bilingüe (inglés /
-español).
+públicos para compartir, subida de imágenes y archivos, y una interfaz en inglés, español
+y portugués.
 
 ---
 
@@ -35,7 +35,8 @@ español).
   Markdown.
 - **Archivos en R2** — subidas de hasta 25 MB, que nunca se guardan en la base de datos.
 - **Servidor MCP** — conecta asistentes de IA (Claude Desktop, Cursor, Zed) a tu espacio.
-- **Interfaz bilingüe** — inglés y español, con cambio de idioma al instante.
+- **Tres idiomas** — inglés, español y portugués, con cambio al instante desde la barra lateral,
+  la pantalla de acceso o los **Ajustes del Workspace**.
 
 ## Capturas de pantalla
 
@@ -573,6 +574,7 @@ dentro de una transacción. Son idempotentes, salvo las que usan `ALTER TABLE` (
 | `0005_api_tokens.sql` | `api_tokens` — tokens para el servidor MCP e integraciones de CLI |
 | `0006_page_features.sql` | `pages.deleted_at` (papelera), `is_favorite`, `full_width`, `is_project`, `cover` + índice |
 | `0007_block_props.sql` | `blocks.props` — JSON con los ajustes de cada bloque (ancho / alineación / pie de imagen) |
+| `0008_token_previews.sql` | Nada nuevo: recorta a su vista previa los tokens de API que se guardaban completos |
 
 > **`0006` es obligatoria antes de desplegar esta versión.** La API ahora filtra por
 > `pages.deleted_at`, así que con una D1 que no la haya aplicado todas las peticiones de páginas
@@ -661,6 +663,7 @@ cp .env.example .dev.vars
 | `AUTH_PASSWORD` | sí | La única contraseña permitida; usa una fuerte |
 | `AUTH_SECRET` | sí | Cadena aleatoria larga para firmar los tokens bearer. Genérala con `openssl rand -hex 32`. Cambiarla **invalida todos los tokens emitidos hasta ese momento**, que es justo lo que quieres si alguno se filtra. |
 | `markflare_DB_PATH` | no | Cambia la ruta del SQLite local (por defecto `./data/markflare.db`) |
+| `MARKFLARE_HOST` | no | Dirección en la que escucha el servidor local (por defecto `127.0.0.1`, solo este equipo) |
 
 **Local** — tanto `wrangler pages dev` como el servidor Express local leen `.dev.vars`.
 
@@ -694,8 +697,12 @@ La configuración de cliente para Claude Desktop, Cursor y Zed está en
 - **Autenticación** — un solo usuario. Tokens bearer HMAC-SHA256 de 24 h, comparaciones en tiempo
   constante e inicio de sesión limitado a 5 intentos por minuto por IP.
 - **CORS** — solo mismo origen; el frontend y `/api` comparten host.
-- **Claves foráneas** — `PRAGMA foreign_keys = ON` se ejecuta en cada petición a D1, porque sus
-  conexiones empiezan con las claves foráneas desactivadas.
+- **Claves foráneas** — D1 las aplica por defecto; el servidor local las activa con
+  `PRAGMA foreign_keys = ON`.
+- **Tokens de API** — el token completo se muestra una sola vez, al crearlo; la base de datos solo
+  guarda una vista previa. Un token de API no puede crear, listar ni revocar tokens.
+- **Cabeceras de seguridad** — `public/_headers` define una Content-Security-Policy y las cabeceras
+  habituales en Pages. Un proveedor nuevo de contenido incrustado necesita su origen en `frame-src`.
 - **Enlaces públicos** — tokens de 128 bits, regenerados en cada reactivación. Las peticiones de los
   visitantes se limitan al árbol de descendientes del enlace, así que no se puede subir a páginas
   superiores.

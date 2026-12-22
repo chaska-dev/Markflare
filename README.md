@@ -14,7 +14,7 @@ A self-hosted, block-based note-taking workspace that runs entirely on **Cloudfl
 </div>
 
 Pages with nested subpages, to-do lists, code blocks, tables, public share links, image
-and file uploads, and a bilingual interface (English / Spanish).
+and file uploads, and an interface in English, Spanish and Portuguese.
 
 ---
 
@@ -30,7 +30,8 @@ and file uploads, and a bilingual interface (English / Spanish).
 - **Markdown in and out** — import a `.md` file, export any page back to Markdown.
 - **File storage in R2** — uploads up to 25 MB, never stored in the database.
 - **MCP server** — connect AI assistants (Claude Desktop, Cursor, Zed) to your workspace.
-- **Bilingual UI** — English and Spanish, switchable at runtime.
+- **Three languages** — English, Spanish and Portuguese, switchable at runtime from the
+  sidebar, the login screen or **Workspace Settings**.
 
 ## Screenshots
 
@@ -567,6 +568,7 @@ transaction. They are idempotent, so re-running is safe.
 | `0005_api_tokens.sql` | `api_tokens` — tokens for the MCP server and CLI integrations |
 | `0006_page_features.sql` | `pages.deleted_at` (Trash), `is_favorite`, `full_width`, `is_project`, `cover` + index |
 | `0007_block_props.sql` | `blocks.props` — JSON bag for per-block settings (image width / alignment / caption) |
+| `0008_token_previews.sql` | Nothing new: cuts the API tokens already stored in full down to their preview |
 
 > **`0006` is required before deploying this version.** The API now filters on
 > `pages.deleted_at`, so against a D1 that has not applied it every page request fails with
@@ -655,6 +657,7 @@ cp .env.example .dev.vars
 | `AUTH_PASSWORD` | yes | The single allowed password — use a strong one |
 | `AUTH_SECRET` | yes | Long random string for signing bearer tokens. Generate with `openssl rand -hex 32`. Rotating it **invalidates every token issued so far**, which is what you want if one ever leaks. |
 | `markflare_DB_PATH` | no | Override the local SQLite path (default `./data/markflare.db`) |
+| `MARKFLARE_HOST` | no | Address the local server listens on (default `127.0.0.1`, this machine only) |
 
 **Local** — read from `.dev.vars` by both `wrangler pages dev` and the local Express server.
 
@@ -688,8 +691,12 @@ Client configuration for Claude Desktop, Cursor and Zed is in
 - **Auth** — single user. 24h HMAC-SHA256 bearer tokens, constant-time comparisons, login
   rate-limited to 5 attempts per minute per IP.
 - **CORS** — same-origin only; the frontend and `/api` share a host.
-- **Foreign keys** — `PRAGMA foreign_keys = ON` runs on every D1 request, because D1
-  connections start with FKs off.
+- **Foreign keys** — D1 enforces them by default; the local server turns them on with
+  `PRAGMA foreign_keys = ON`.
+- **API tokens** — the full token is shown once, when it is created; the database keeps only
+  a preview. An API token can't create, list or revoke tokens.
+- **Security headers** — `public/_headers` sets a Content-Security-Policy and the usual
+  hardening headers on Pages. A new embed provider needs its origin in `frame-src` there.
 - **Public shares** — 128-bit tokens, regenerated on every re-activation. Visitor requests
   are scoped to the share's descendant tree, so a share can't be walked upwards.
 - **Deleting pages** — cascading a page also removes its blocks, the files they referenced,

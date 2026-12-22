@@ -14,8 +14,8 @@ Um espaço de notas em blocos, auto-hospedado, que roda inteiramente na **Cloudf
 </div>
 
 Páginas com subpáginas aninhadas, listas de tarefas, blocos de código, tabelas, links públicos
-de compartilhamento, upload de imagens e arquivos, e uma interface bilíngue (inglês /
-espanhol).
+de compartilhamento, upload de imagens e arquivos, e uma interface em inglês, espanhol
+e português.
 
 ---
 
@@ -34,7 +34,8 @@ espanhol).
   Markdown.
 - **Arquivos no R2** — uploads de até 25 MB, nunca armazenados no banco de dados.
 - **Servidor MCP** — conecte assistentes de IA (Claude Desktop, Cursor, Zed) ao seu espaço.
-- **Interface bilíngue** — inglês e espanhol, com troca de idioma na hora.
+- **Três idiomas** — inglês, espanhol e português, com troca na hora pela barra lateral, pela tela
+  de login ou pelas **Configurações do Workspace**.
 
 ## Capturas de tela
 
@@ -572,6 +573,7 @@ uma transação. São idempotentes, exceto as que usam `ALTER TABLE` (veja a not
 | `0005_api_tokens.sql` | `api_tokens` — tokens para o servidor MCP e integrações de CLI |
 | `0006_page_features.sql` | `pages.deleted_at` (lixeira), `is_favorite`, `full_width`, `is_project`, `cover` + índice |
 | `0007_block_props.sql` | `blocks.props` — JSON com os ajustes de cada bloco (largura / alinhamento / legenda da imagem) |
+| `0008_token_previews.sql` | Nada novo: reduz à prévia os tokens de API que eram gravados por inteiro |
 
 > **A `0006` é obrigatória antes do deploy desta versão.** A API agora filtra por `pages.deleted_at`, então,
 > em um D1 que não a tenha aplicado, toda requisição de página falha com "no such column". Execute antes
@@ -659,6 +661,7 @@ cp .env.example .dev.vars
 | `AUTH_PASSWORD` | sim | A única senha permitida; use uma forte |
 | `AUTH_SECRET` | sim | String aleatória longa para assinar os tokens bearer. Gere com `openssl rand -hex 32`. Trocá-la **invalida todos os tokens emitidos até então**, que é exatamente o que você quer se algum vazar. |
 | `markflare_DB_PATH` | não | Altera o caminho do SQLite local (padrão `./data/markflare.db`) |
+| `MARKFLARE_HOST` | não | Endereço em que o servidor local escuta (padrão `127.0.0.1`, só esta máquina) |
 
 **Local** — tanto o `wrangler pages dev` quanto o servidor Express local leem `.dev.vars`.
 
@@ -692,8 +695,12 @@ inglês).
 - **Autenticação** — um único usuário. Tokens bearer HMAC-SHA256 de 24 h, comparações em tempo constante e
   login limitado a 5 tentativas por minuto por IP.
 - **CORS** — somente mesma origem; o frontend e `/api` compartilham o host.
-- **Chaves estrangeiras** — `PRAGMA foreign_keys = ON` é executado em cada requisição ao D1, porque as
-  conexões começam com as chaves estrangeiras desativadas.
+- **Chaves estrangeiras** — o D1 as aplica por padrão; o servidor local as ativa com
+  `PRAGMA foreign_keys = ON`.
+- **Tokens de API** — o token completo aparece uma única vez, ao ser criado; o banco guarda só uma
+  prévia. Um token de API não pode criar, listar nem revogar tokens.
+- **Cabeçalhos de segurança** — `public/_headers` define uma Content-Security-Policy e os cabeçalhos
+  usuais no Pages. Um novo provedor de conteúdo incorporado precisa da sua origem em `frame-src`.
 - **Links públicos** — tokens de 128 bits, gerados de novo a cada reativação. As requisições dos visitantes
   ficam restritas à árvore de descendentes do link, então não é possível subir para páginas superiores.
 - **Excluir páginas** — excluir uma página em cascata também remove seus blocos, os arquivos que eles usavam
