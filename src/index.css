@@ -3684,9 +3684,21 @@ button:hover .icon-document,
   color: var(--text-primary);
 }
 
+/* The toolbar comes between the cover and the icon in the DOM. Indent it past
+   the icon (72px + 12px gap), and keep it above .page-header--with-cover, whose
+   empty area spans the toolbar and would otherwise take its clicks. */
+.page-view--cover-icon .page-actions {
+  position: relative;
+  z-index: 11;
+  flex-wrap: wrap;
+  margin-left: calc(24px + 72px + 12px);
+}
+
+/* Pull the icon up beside the toolbar so their bottom edges line up:
+   72px icon + 16px .page-actions margin + 8px .page-main-header margin. */
 .page-header--with-cover {
   position: relative;
-  margin-top: -44px;
+  margin-top: calc(-1 * (72px + 16px + 8px));
   z-index: 10;
 }
 

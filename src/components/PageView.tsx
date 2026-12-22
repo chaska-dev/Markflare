@@ -114,6 +114,8 @@ export function PageView() {
   // Subpages (parent_id !== null) and regular private notes do not get a banner.
   const isProjectRoot = isProj && !page.parent_id && !isTrashed;
   const hasCover = isProjectRoot && Boolean(cover);
+  // With both, the icon straddles the cover's edge and the toolbar sits beside it.
+  const hasCoverIcon = hasCover && Boolean(page.icon);
 
   const breadcrumbs = getPageBreadcrumbs(id);
 
@@ -234,7 +236,7 @@ export function PageView() {
   };
 
   return (
-    <div className={`page-view ${hasCover ? 'page-view--has-cover' : ''} ${isFullWidth ? 'page-view--full-width' : ''}`}>
+    <div className={`page-view ${hasCover ? 'page-view--has-cover' : ''} ${hasCoverIcon ? 'page-view--cover-icon' : ''} ${isFullWidth ? 'page-view--full-width' : ''}`}>
       {isProjectRoot && (
         <CoverBanner
           cover={cover}
@@ -341,7 +343,7 @@ export function PageView() {
         anchorRect={shareAnchor}
       />
 
-      <div className={`page-header ${hasCover ? 'page-header--with-cover' : ''}`}>
+      <div className={`page-header ${hasCoverIcon ? 'page-header--with-cover' : ''}`}>
         {page.icon && (
           <button
             ref={iconBtnRef}
