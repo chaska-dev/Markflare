@@ -25,7 +25,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     },
   });
   if (res.status === 401) {
-    if (!path.startsWith('/share')) {
+    // A failed login must not reload the page: the form shows the error.
+    if (!path.startsWith('/share') && path !== '/auth/login') {
       localStorage.removeItem('auth_token');
       localStorage.removeItem('auth_expires_at');
       window.location.href = '/login';

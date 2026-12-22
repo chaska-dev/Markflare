@@ -197,7 +197,8 @@ export function PageProvider({ children }: { children: ReactNode }) {
   const getPageBreadcrumbs = (id: string): Page[] => {
     const breadcrumbs: Page[] = [];
     let current = pages.find(p => p.id === id);
-    while (current) {
+    // The includes() check stops at a parent_id cycle instead of looping forever.
+    while (current && !breadcrumbs.includes(current)) {
       breadcrumbs.unshift(current);
       if (current.parent_id) {
         current = pages.find(p => p.id === current?.parent_id);

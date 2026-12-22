@@ -3,6 +3,7 @@ import { motion } from 'motion/react';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { useNavigate } from 'react-router-dom';
+import { ApiError } from '../api/client';
 import { Logo } from './Logo';
 import { useLanguage } from '../i18n/LanguageContext';
 import { LanguageSwitcher } from './LanguageSwitcher';
@@ -35,7 +36,12 @@ export function Login() {
       await login(username, password);
       navigate('/');
     } catch (err) {
-      setError(t('login.invalidCredentials'));
+      const status = err instanceof ApiError ? err.status : 0;
+      setError(t(
+        status === 429 ? 'login.tooManyAttempts'
+          : status === 400 || status === 401 ? 'login.invalidCredentials'
+          : 'login.serverError'
+      ));
     } finally {
       setLoading(false);
     }
@@ -127,8 +133,8 @@ export function Login() {
               type="button"
               className="login-password-toggle"
               onClick={() => setShowPassword(prev => !prev)}
-              title={showPassword ? 'Hide password' : 'Show password'}
-              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              title={showPassword ? t('login.hidePassword') : t('login.showPassword')}
+              aria-label={showPassword ? t('login.hidePassword') : t('login.showPassword')}
               tabIndex={-1}
             >
               {showPassword ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
