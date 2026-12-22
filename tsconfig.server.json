@@ -1,0 +1,16 @@
+// Type-check for the local backend and the MCP server, which tsconfig.json (the
+// app build) does not cover. Run with: pnpm run typecheck
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["server", "mcp"]
+}
