@@ -28,9 +28,8 @@ export interface EmbedInfo {
 // allow-same-origin was not verified (no network access), so none drops it.
 const SANDBOX = 'allow-scripts allow-same-origin allow-popups allow-presentation';
 
-// Where the iframes point, for a Content-Security-Policy `frame-src`. The app
-// sets no CSP of its own today; keep this in step with the providers below if
-// it ever does.
+// Where the iframes point. The Content-Security-Policy in public/_headers lists
+// the same origins in `frame-src`: a provider added here has to go there too.
 export const EMBED_FRAME_ORIGINS = [
   'https://www.youtube-nocookie.com',
   'https://player.vimeo.com',
